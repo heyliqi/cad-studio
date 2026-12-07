@@ -1,0 +1,3 @@
+# Preserve V1.0 Single-File Interactive HTML Prototype Container
+FROM nginx:alpine
+COPY prototype/index.html /usr/share/nginx/html/index.html
