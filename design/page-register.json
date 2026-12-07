@@ -1,0 +1,535 @@
+{
+  "product": "CAD Studio",
+  "version": "1.0",
+  "kind": "prototype-page-and-operation-register",
+  "note": "登记项为页面、操作区或弹窗，不等于独立网页；真实引擎与后端尚未接入。部分功能为配置示例。",
+  "workspaces": [
+    {
+      "id": "M01",
+      "name": "工程中心",
+      "mode": "manage",
+      "navigation": "#modes [data-mode=\"manage\"]",
+      "items": [
+        {
+          "id": "M01-01",
+          "name": "工程首页",
+          "kind": "subpage",
+          "access": "[data-p9page=\"home\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-02",
+          "name": "工程管理",
+          "kind": "subpage",
+          "access": "[data-p9page=\"projects\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-03",
+          "name": "文件与版本",
+          "kind": "subpage",
+          "access": "[data-p9page=\"files\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-04",
+          "name": "成果中心",
+          "kind": "subpage",
+          "access": "[data-p9page=\"outputs\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-05",
+          "name": "任务中心",
+          "kind": "subpage",
+          "access": "[data-p9page=\"tasks\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-06",
+          "name": "工作区管理",
+          "kind": "subpage",
+          "access": "[data-p9page=\"workspace\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-07",
+          "name": "系统设置",
+          "kind": "subpage",
+          "access": "[data-p9page=\"settings\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-08",
+          "name": "扩展管理",
+          "kind": "subpage",
+          "access": "[data-p9page=\"extensions\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-09",
+          "name": "私有化部署",
+          "kind": "subpage",
+          "access": "[data-p9page=\"deploy\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M01-10",
+          "name": "备份与恢复",
+          "kind": "subpage",
+          "access": "[data-p9page=\"backup\"]",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M02",
+      "name": "二维查看",
+      "mode": "view",
+      "navigation": "#modes [data-mode=\"view\"]",
+      "items": [
+        {
+          "id": "M02-01",
+          "name": "实体检查",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-02",
+          "name": "图块浏览",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-03",
+          "name": "图块实例",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-04",
+          "name": "组合筛选",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-05",
+          "name": "文字提取",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-06",
+          "name": "尺寸提取",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-07",
+          "name": "区域框选",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-08",
+          "name": "专业测量",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-09",
+          "name": "轻量编辑",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-10",
+          "name": "批注",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M02-11",
+          "name": "实体导出",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M03",
+      "name": "三维查看",
+      "mode": "3d",
+      "navigation": "#modes [data-mode=\"3d\"]",
+      "items": [
+        {
+          "id": "M03-01",
+          "name": "模型查看与模型树",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-02",
+          "name": "构件属性",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-03",
+          "name": "剖切",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-04",
+          "name": "爆炸视图",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-05",
+          "name": "BIM 属性与空间",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-06",
+          "name": "三维测量",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-07",
+          "name": "模型检查",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-08",
+          "name": "二维三维联动",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M03-09",
+          "name": "模型输出",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M04",
+      "name": "图纸解析",
+      "mode": "industry",
+      "navigation": "#modes [data-mode=\"industry\"]",
+      "items": [
+        {
+          "id": "M04-01",
+          "name": "行业模板中心",
+          "kind": "subpage",
+          "access": "[data-i7step=\"0\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-02",
+          "name": "识别规则配置",
+          "kind": "subpage",
+          "access": "[data-i7step=\"1\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-03",
+          "name": "自定义数据模型",
+          "kind": "subpage",
+          "access": "[data-i7step=\"2\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-04",
+          "name": "设备与编号关联",
+          "kind": "subpage",
+          "access": "[data-i7step=\"3\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-05",
+          "name": "空间与区域提取",
+          "kind": "subpage",
+          "access": "[data-i7step=\"4\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-06",
+          "name": "管线拓扑分析",
+          "kind": "subpage",
+          "access": "[data-i7step=\"5\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-07",
+          "name": "图纸表格解析",
+          "kind": "subpage",
+          "access": "[data-i7step=\"6\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-08",
+          "name": "批量图纸处理",
+          "kind": "subpage",
+          "access": "[data-i7step=\"7\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-09",
+          "name": "解析成果校核",
+          "kind": "subpage",
+          "access": "[data-i7step=\"8\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M04-10",
+          "name": "数据成果中心",
+          "kind": "subpage",
+          "access": "[data-i7step=\"9\"]",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M05",
+      "name": "图纸分析",
+      "mode": "compare",
+      "navigation": "#modes [data-mode=\"compare\"]",
+      "items": [
+        {
+          "id": "M05-01",
+          "name": "版本对比",
+          "kind": "operation",
+          "access": "ribbon/弹窗",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M05-02",
+          "name": "差异校核",
+          "kind": "operation",
+          "access": "ribbon/弹窗",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M05-03",
+          "name": "重复图元",
+          "kind": "operation",
+          "access": "ribbon/弹窗",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M05-04",
+          "name": "质量检查",
+          "kind": "operation",
+          "access": "ribbon/弹窗",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M05-05",
+          "name": "工程量",
+          "kind": "operation",
+          "access": "ribbon/弹窗",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M05-06",
+          "name": "差异报告",
+          "kind": "operation",
+          "access": "ribbon/弹窗",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M06",
+      "name": "空间建模",
+      "mode": "build",
+      "navigation": "#modes [data-mode=\"build\"]",
+      "items": [
+        {
+          "id": "M06-01",
+          "name": "建模预处理",
+          "kind": "subpage",
+          "access": "[data-bstep=\"0\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M06-02",
+          "name": "楼层与墙体",
+          "kind": "subpage",
+          "access": "[data-bstep=\"1\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M06-03",
+          "name": "门窗洞口",
+          "kind": "subpage",
+          "access": "[data-bstep=\"2\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M06-04",
+          "name": "立面与屋顶",
+          "kind": "subpage",
+          "access": "[data-bstep=\"3\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M06-05",
+          "name": "构件与设备",
+          "kind": "subpage",
+          "access": "[data-bstep=\"4\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M06-06",
+          "name": "总平面建模",
+          "kind": "subpage",
+          "access": "[data-bstep=\"5\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M06-07",
+          "name": "检查与输出",
+          "kind": "subpage",
+          "access": "[data-bstep=\"6\"]",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M07",
+      "name": "格式转换",
+      "mode": "convert",
+      "navigation": "#modes [data-mode=\"convert\"]",
+      "items": [
+        {
+          "id": "M07-01",
+          "name": "二维转换",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M07-02",
+          "name": "三维转换",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M07-03",
+          "name": "数据导出",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M07-04",
+          "name": "批量转换",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M07-05",
+          "name": "任务队列",
+          "kind": "operation",
+          "access": "ribbon/操作区",
+          "implementation": "prototype/demo"
+        }
+      ]
+    },
+    {
+      "id": "M08",
+      "name": "AI 与开放工具",
+      "mode": "aiwork",
+      "navigation": "#modes [data-mode=\"aiwork\"]",
+      "items": [
+        {
+          "id": "M08-01",
+          "name": "AI 图纸助手",
+          "kind": "subpage",
+          "access": "[data-a8step=\"0\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M08-02",
+          "name": "工具调用调试",
+          "kind": "subpage",
+          "access": "[data-a8step=\"1\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M08-03",
+          "name": "Skill 管理",
+          "kind": "subpage",
+          "access": "[data-a8step=\"2\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M08-04",
+          "name": "MCP 服务",
+          "kind": "subpage",
+          "access": "[data-a8step=\"3\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M08-05",
+          "name": "自动化工作流",
+          "kind": "subpage",
+          "access": "[data-a8step=\"4\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M08-06",
+          "name": "模型配置",
+          "kind": "subpage",
+          "access": "[data-a8step=\"5\"]",
+          "implementation": "prototype/demo"
+        },
+        {
+          "id": "M08-07",
+          "name": "执行记录",
+          "kind": "subpage",
+          "access": "[data-a8step=\"6\"]",
+          "implementation": "prototype/demo"
+        }
+      ]
+    }
+  ],
+  "legacy": [
+    {
+      "mode": "parse",
+      "name": "基础解析（兼容演示）",
+      "primaryNavigation": false,
+      "access": "统一图纸解析 Ribbon、工具菜单、帮助"
+    }
+  ]
+}
