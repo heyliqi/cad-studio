@@ -1,0 +1,28 @@
+{
+  "name": "@cad-studio/cad-engine",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cad-studio/contracts": "workspace:*",
+    "@cad-studio/geometry": "workspace:*",
+    "@mlightcad/cad-simple-viewer": "1.8.3",
+    "@mlightcad/data-model": "1.16.16",
+    "@mlightcad/mtext-parser": "1.5.7",
+    "@mlightcad/mtext-renderer": "0.13.13",
+    "@mlightcad/three-renderer": "1.8.3",
+    "@velipso/polybool": "^1.1.1",
+    "lodash-es": "4.17.21",
+    "three": "^0.186.1"
+  },
+  "devDependencies": {
+    "@types/lodash-es": "^4.17.12",
+    "@types/three": "^0.186.0"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "cad-studio",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "CAD Studio — 智能 CAD 图纸查看、解析、分析、数据提取及三维资产生产工作台",
+  "scripts": {
+    "prepare:assets": "node scripts/prepare-assets.mjs",
+    "dev:web": "node scripts/prepare-assets.mjs && pnpm --filter @cad-studio/web dev",
+    "build:web": "node scripts/prepare-assets.mjs && pnpm --filter @cad-studio/web build",
+    "typecheck": "pnpm -r run typecheck",
+    "test:unit": "pnpm --filter @cad-studio/geometry test",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

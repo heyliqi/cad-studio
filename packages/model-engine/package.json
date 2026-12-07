@@ -1,0 +1,23 @@
+{
+  "name": "@cad-studio/model-engine",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cad-studio/contracts": "workspace:*",
+    "fflate": "0.8.2",
+    "occt-import-js": "0.0.23",
+    "online-3d-viewer": "0.18.0",
+    "three": "0.176.0",
+    "web-ifc": "0.0.68"
+  },
+  "devDependencies": {
+    "@types/three": "^0.176.0"
+  }
+}
