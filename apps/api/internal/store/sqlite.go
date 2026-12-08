@@ -694,10 +694,26 @@ func (s *Store) ReprocessPdfVersion(versionID string, drawingScale float64) (*do
 	if err := os.MkdirAll(filepath.Dir(candAbs), 0o755); err != nil {
 		return nil, err
 	}
-	// Replace derived cache file (never touching blobs/)
-	_ = os.Chmod(candAbs, 0o644)
-	_ = os.Remove(candAbs)
-	if err := os.WriteFile(candAbs, dxfBytes, 0o444); err != nil {
+	// Atomically replace derived cache file via sibling temp file (never touching blobs/ and never deleting candAbs before write succeeds)
+	tmpFile, err := os.CreateTemp(filepath.Dir(candAbs), ".pdf-derived-*.dxf.tmp")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmpFile.Write(dxfBytes); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(tmpPath, 0o444)
+	if err := os.Rename(tmpPath, candAbs); err != nil {
 		return nil, err
 	}
 
@@ -741,9 +757,9 @@ func (s *Store) ConvertExistingDwgVersion(ctx context.Context, versionID string)
 	origAbs := filepath.Join(s.dataDir, ver.StoragePath)
 	candRel := filepath.Join("derived", ver.ProjectID, ver.ID+".dxf")
 	candAbs := filepath.Join(s.dataDir, candRel)
-	_ = os.Chmod(candAbs, 0o644)
-	_ = os.Remove(candAbs)
 
+	// ConvertToDerivedDxf runs inside an isolated temp sandbox and atomically renames into candAbs only on success,
+	// preserving any previously converted derived DXF if re-conversion fails.
 	if err := s.dwgBridge.ConvertToDerivedDxf(ctx, origAbs, candAbs); err != nil {
 		return nil, err
 	}

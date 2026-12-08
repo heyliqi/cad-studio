@@ -22,24 +22,26 @@
 
 ### 1. 确定性几何、斜屋顶布尔裁剪、总图道路与三维质量门禁单元测试 (`@cad-studio/geometry`)
 - **执行命令**：`pnpm test:unit` (`vitest run`)
-- **测试结果**：**7 / 7 通过**
+- **测试结果**：**8 / 8 通过**
   - 验证二维欧氏距离、闭合多边形鞋带面积、三点夹角及对象捕捉精度；
   - 验证设备图块与邻近文字编号欧氏关联、`SourceReference` 句柄证据链生成及 V1 vs V2 位移/新增/删除对比；
   - 验证 DXF Bulge 圆弧精确采样（逆时针、顺时针、零曲率及退化点边界）；
   - 验证三维 Sutherland-Hodgman 半空间布尔裁剪算法（`clipPolygonByPlane3D`）将山墙精确裁剪为屋顶下方闭合三角形；
-  - 验证弧形龙骨玻璃幕墙、双坡/四坡/单坡斜屋顶布尔裁剪与总平面车行道路/地块导出的二进制 `.glb` 头部魔数严格等于 `0x46546C67` 且 NaN 顶点数为 `0`；
-  - 验证五维三维模型质量门禁（`evaluateParametricModelQuality`）与确定性自动修复器（`autoRepairParametricConfig`）准确检出并修复 `3600mm` 量纲错误、`0.45m` 外墙未闭合间隙及越界窗户至 `Grade A`（100 分）。
+  - 验证弧形龙骨玻璃幕墙、双坡/四坡/单坡斜屋顶布尔裁剪（含屋脊与屋檐世界坐标高程几何正确性断言）与总平面车行道路/地块导出的二进制 `.glb` 头部魔数严格等于 `0x46546C67` 且 NaN 顶点数为 `0`；
+  - 验证五维三维模型质量门禁（`evaluateParametricModelQuality`）与确定性自动修复器（`autoRepairParametricConfig`）准确检出并修复 `3600mm` 量纲错误、起终点 `(x1,y1)`/`(x2,y2)` 外墙未闭合间隙、非法 `NaN` 尺寸及越界窗户至 `Grade A`（100 分）；
+  - 验证 `LINE` 线段构成的建筑外轮廓与闭合核心筒内墙（`exterior` vs 内隔墙）的准确分类与闭合质检。
 
 ### 2. Go + 纯 Go SQLite 后端集成测试 (`apps/api`)
 - **执行命令**：`cd apps/api && go test -v ./...`
 - **多架构交叉编译验证**：
   - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` — **通过**
   - `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...` — **通过**
-- **测试结果**：**4 / 4 测试套件全部通过（`go -C apps/api test -count=1 -v ./...`，0.61s）**
+- **测试结果**：**5 / 5 测试套件全部通过（`go -C apps/api test -count=1 -v ./...`）**
   - `TestHealthAndSeededImmutableFixtures`：健康检查、多版本不可变 SHA-256 与 `$INSUNITS` 标定校验；
   - `TestImmutableVersioningDwgHeaderAndIsolatedConverter`：DWG `AC1032` 头部识别、进程隔离转换、V1/V2 原文件零篡改、0 字节上传拦截与全量 ZIP 备份；
   - `TestVectorPdfPreprocessingRasterGuardAndScaleRecalibration`：真实矢量工程图 `masterplan_site_v1.pdf` 上传、`/FlateDecode` 与 `/OCG` CAD 图层（`A-WALL`/`A-CURTAIN`/`A-ROAD`/`A-PLOT`）及 UTF-16BE 中文（`科研综合楼`/`南向弧形幕墙`）提取、`1:100 -> 1:200` 在线无损比例重标定、超长中文 `/OCG` 图层名 UTF-8 字符边界安全截断校验，以及扫描位图 PDF 与加密 PDF 的诚实拦截（零伪造坐标）；
-  - `TestDirectoryModeDwgConverterProfilesAndGroundedQualityGatedAiRouter`：目录沙箱型（`{input_dir}`/`{output_dir}`）外挂 DWG 转换器测试、多云元数据（`169.254.169.254` / 阿里云 `100.100.100.200` / `0.0.0.0`）及 HTTP 302 重定向 SSRF 拦截、内网出境锁校验、API Key 落库及 JSON/ZIP 全量备份包脱敏校验、模拟 OpenAI 兼容服务端幻觉图层（`FAKE-CAMERA-LAYER` -> 自动对齐 `E-CCTV`）与毫米量纲错误（`3600` -> 自动折算 `3.6m`）门禁纠偏，以及上游超时 504 场景下 `hybrid_auto` 零中断自动回退本地确定性引擎。
+  - `TestDirectoryModeDwgConverterProfilesAndGroundedQualityGatedAiRouter`：目录沙箱型（`{input_dir}`/`{output_dir}`）外挂 DWG 转换器测试、多云元数据（`169.254.169.254` / 阿里云 `100.100.100.200` / `0.0.0.0`）及 HTTP 302 重定向 SSRF 拦截、内网出境锁校验、API Key 落库及 JSON/ZIP 全量备份包脱敏校验、模拟 OpenAI 兼容服务端幻觉图层（`FAKE-CAMERA-LAYER` -> 自动对齐 `E-CCTV`）与毫米量纲错误（`3600` -> 自动折算 `3.6m`）门禁纠偏，以及上游超时 504 场景下 `hybrid_auto` 零中断自动回退本地确定性引擎；
+  - `TestPdfToUnicodeKidsOrderPngPredictorDwgAtomicAndAiEdgeGates`：覆盖 `/Catalog -> /Pages -> /Kids` 乱序对象号页面树解析、PNG `/Predictor 15` Filter 3 (`Average`) & Filter 4 (`Paeth`) 压缩 `/ObjStm` 还原、子集化 2-byte `/ToUnicode` CMap (`beginbfchar`/`beginbfrange`) 中文还原、带空格引号路径只读沙箱 DWG 转换与重复转换失败不破坏既有派生 DXF 原子保护、套接字层 `ValidateResolvedIP` DNS Rebinding / IPv4-mapped IPv6 SSRF 防护、前置散文含 `{...}` + Markdown 代码块 JSON 提取、OpenAI 原生 `tool_calls` 兼容、无 `/v1` 根地址自动补全及 `MinQualityScore` 阈值阻断/降级。
 
 ### 3. 全仓 TypeScript 类型检查与生产前端构建
 - **执行命令**：`pnpm typecheck && pnpm build:web`

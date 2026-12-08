@@ -10,7 +10,7 @@
 ## 决策
 
 ### 1. 纯 Go 洁净室 PDF 矢量预处理器（`apps/api/internal/converter/pdf_vector.go`）
-- **零第三方依赖 / 零 GPL 风险**：完全基于 Go 标准库（`compress/zlib`、`compress/flate`、`unicode/utf16`）解析 ISO 32000-1 PDF 间接对象、`/ObjStm` 压缩对象流、`/FlateDecode`（含 PNG Predictor 还原）、`/OCG` 可选内容组（还原 `A-WALL`、`A-CURTAIN`、`A-ROAD`、`A-PLOT` 等原始 CAD 图层）、仿射变换矩阵栈 `cm`、直线/矩形/三次贝塞尔曲线路径以及 UTF-16BE 中文标注，输出标准 `AC1015` 派生 DXF，原始 PDF 保持 `0444` 只读不可变。
+- **零第三方依赖 / 零 GPL 风险**：完全基于 Go 标准库（`compress/zlib`、`compress/flate`、`unicode/utf16`）解析 ISO 32000-1 PDF `/Catalog -> /Pages -> /Kids` 页面树继承结构、间接对象、`/ObjStm` 压缩对象流、`/FlateDecode`（含 PNG Predictor 0–4 全量行滤波器还原）、`/OCG` 可选内容组（还原 `A-WALL`、`A-CURTAIN`、`A-ROAD`、`A-PLOT` 等原始 CAD 图层）、仿射变换矩阵栈 `cm`、直线/矩形/三次贝塞尔曲线路径，以及 UTF-16BE 与子集化 CIDFont/TrueType `/ToUnicode` CMap（`beginbfchar`/`beginbfrange`）中文工程标注，输出标准 `AC1015` 派生 DXF，原始 PDF 保持 `0444` 只读不可变。
 - **诚实拦截扫描件与加密件**：当检测到 `/Encrypt` 或 `vectorPathCount == 0`（扫描位图 PDF）时，标记为 `raster_pdf_unsupported` 并在界面如实提示，绝不伪造矢量坐标；支持 `1:N` 工程比例尺在线无损重标定（`POST /api/v1/versions/{versionId}/pdf-preprocess`）。
 
 ### 2. M06 复杂几何深化与三维生成质量门禁（`packages/geometry`）
@@ -19,7 +19,7 @@
 - **总平面道路与地块**：实现带尖角斜接限制（Miter-Limit Clamp）的中心线偏移放样算法（`buildPolylineRibbonPolygon2D`），生成车行道沥青路面、双侧抬高路缘石及地块/广场/绿地闭合挤压体。
 
 ### 3. 内/外网双模 LLM 路由与五重确定性质量门禁（`apps/api/internal/ai/router.go` + `@cad-studio/geometry`）
-1. **双网域安全隔离与密钥脱敏**：支持 `intranet`（内网锁死 + 云元数据 `169.254.169.254` SSRF 硬件级拦截）与 `external`（服务端安全代理 DeepSeek / 通义千问 / OpenAI 等公网兼容接口，API Key 落库脱敏，前端与备份包零明文暴露）。
+1. **双网域安全隔离与密钥脱敏**：支持 `intranet`（内网锁死 + URL/重定向与底层套接字 `DialContext` 解析 IP 二次校验拦截 DNS Rebinding 及多云元数据 `169.254.169.254`/`100.100.100.200`/`fd00:ec2::254` SSRF）与 `external`（服务端安全代理 DeepSeek / 通义千问 / OpenAI 等公网兼容接口，API Key 落库脱敏，前端与备份包零明文暴露）。
 2. **图纸真实 Schema 摘要锚定（Context Digest Grounding）**：请求前自动提取当前激活图纸的真实图层、图块定义、属性标签与米制跨度喂给模型，从源头消除盲猜。
 3. **五重确定性质量门禁（5-Stage Quality Gate）**：
    - **Gate 1（Schema 与工具白名单契约）**：剥离 `<think>` 推理块，强校验受控确定性工具名与 JSON 结构；

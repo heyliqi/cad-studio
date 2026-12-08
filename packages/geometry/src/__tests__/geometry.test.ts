@@ -247,7 +247,60 @@ describe('@cad-studio/geometry deterministic calculations', () => {
     const glb = await exportParametricBuildingGlb(cfg);
     expect(new DataView(glb).getUint32(0, true)).toBe(0x46546c67);
 
-    // Also verify hip and shed roof modes produce 0 NaN vertices
+    // Also verify hip and shed roof modes produce 0 NaN vertices, and verify real world-space roof deck ridge/eave elevations!
+    // Check gable roof world-space Y geometry: ridge (z ≈ 0) MUST be higher than north/south eaves (Λ gable, not inverted V!)
+    {
+      cfg.roofType = 'gable';
+      cfg.roofPitchDeg = 24;
+      const gableScene = buildParametricBuildingScene(cfg);
+      gableScene.updateMatrixWorld(true);
+      const northDeck = gableScene.getObjectByName('Roof_GableSlope_North') as import('three').Mesh | undefined;
+      const southDeck = gableScene.getObjectByName('Roof_GableSlope_South') as import('three').Mesh | undefined;
+      const ridgeCap = gableScene.getObjectByName('Roof_RidgeCap') as import('three').Mesh | undefined;
+      expect(northDeck).toBeDefined();
+      expect(southDeck).toBeDefined();
+      expect(ridgeCap).toBeDefined();
+      const ridgeZ = ridgeCap!.position.z;
+      const sampleWorldYAtZ = (mesh: import('three').Mesh) => {
+        const pos = mesh.geometry.getAttribute('position');
+        let ridgeMaxY = -Infinity;
+        let eaveMinY = Infinity;
+        for (let i = 0; i < pos.count; i++) {
+          const v = mesh.localToWorld(
+            mesh.position.clone().set(pos.getX(i), pos.getY(i), pos.getZ(i))
+          );
+          if (Math.abs(v.z - ridgeZ) < 0.25) ridgeMaxY = Math.max(ridgeMaxY, v.y);
+          if (Math.abs(v.z - ridgeZ) > 8.0) eaveMinY = Math.min(eaveMinY, v.y);
+        }
+        return { ridgeMaxY, eaveMinY };
+      };
+      const nElev = sampleWorldYAtZ(northDeck!);
+      const sElev = sampleWorldYAtZ(southDeck!);
+      expect(nElev.ridgeMaxY).toBeGreaterThan(nElev.eaveMinY + 2.5);
+      expect(sElev.ridgeMaxY).toBeGreaterThan(sElev.eaveMinY + 2.5);
+    }
+
+    // Check shed roof world-space Y geometry: north high eave (z < -6) MUST be higher than south low eave (z > +6)
+    {
+      cfg.roofType = 'shed';
+      cfg.roofPitchDeg = 20;
+      const shedScene = buildParametricBuildingScene(cfg);
+      shedScene.updateMatrixWorld(true);
+      const shedDeck = shedScene.getObjectByName('Roof_ShedSlope') as import('three').Mesh | undefined;
+      expect(shedDeck).toBeDefined();
+      const pos = shedDeck!.geometry.getAttribute('position');
+      let northHighY = -Infinity;
+      let southLowY = Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        const v = shedDeck!.localToWorld(
+          shedDeck!.position.clone().set(pos.getX(i), pos.getY(i), pos.getZ(i))
+        );
+        if (v.z < -6) northHighY = Math.max(northHighY, v.y);
+        if (v.z > 6) southLowY = Math.min(southLowY, v.y);
+      }
+      expect(northHighY).toBeGreaterThan(southLowY + 4.0);
+    }
+
     for (const rt of ['hip', 'shed'] as const) {
       cfg.roofType = rt;
       const q = evaluateParametricModelQuality(cfg);
@@ -292,5 +345,35 @@ describe('@cad-studio/geometry deterministic calculations', () => {
     expect(afterReport.grade).toBe('A');
     expect(afterReport.metrics.danglingEndpointCount).toBe(0);
     expect(afterReport.metrics.validOpeningRatio).toBe(1);
+
+    // Also test dangling start-point (x1, y1) corner gap where both (x2, y2) end vertices are already connected, plus NaN height
+    const startGapCfg = extractParametricConfigFromDrawing(null);
+    startGapCfg.walls[0] = { id: 'W01', name: 'S', x1: -17.55, y1: -7.2, x2: 18, y2: -7.2, exterior: true, bulge: 0 };
+    startGapCfg.walls[1] = { id: 'W02', name: 'E', x1: 18, y1: -7.2, x2: 18, y2: 7.2, exterior: true, bulge: 0 };
+    startGapCfg.walls[2] = { id: 'W03', name: 'N', x1: 18, y1: 7.2, x2: -18, y2: 7.2, exterior: true, bulge: 0 };
+    startGapCfg.walls[3] = { id: 'W04', name: 'W', x1: -18, y1: -7.2, x2: -18, y2: 7.2, exterior: true, bulge: 0 };
+    startGapCfg.floors[1].heightM = Number.NaN;
+    const { config: startFixed } = autoRepairParametricConfig(startGapCfg);
+    const startAfter = evaluateParametricModelQuality(startFixed);
+    expect(startAfter.metrics.danglingEndpointCount).toBe(0);
+    expect(startAfter.metrics.nanVertexCount).toBe(0);
+    expect(startAfter.grade).toBe('A');
+  });
+
+  it('classifies LINE-based outer perimeter walls as exterior and inner core polylines as interior', () => {
+    const lineDrw = makeSampleDrawing('V-LINES', 2000);
+    lineDrw.entities = [
+      { id: 'L1', drawingId: 'D', handle: '201', type: 'LINE', layer: 'A-WALL', space: 'Model', colorHex: '#fff', visible: true, bbox: { minX: 0, minY: 0, maxX: 10000, maxY: 0 }, position: { x: 5000, y: 0 }, vertices: [{ x: 0, y: 0 }, { x: 10000, y: 0 }] },
+      { id: 'L2', drawingId: 'D', handle: '202', type: 'LINE', layer: 'A-WALL', space: 'Model', colorHex: '#fff', visible: true, bbox: { minX: 10000, minY: 0, maxX: 10000, maxY: 6000 }, position: { x: 10000, y: 3000 }, vertices: [{ x: 10000, y: 0 }, { x: 10000, y: 6000 }] },
+      { id: 'L3', drawingId: 'D', handle: '203', type: 'LINE', layer: 'A-WALL', space: 'Model', colorHex: '#fff', visible: true, bbox: { minX: 0, minY: 6000, maxX: 10000, maxY: 6000 }, position: { x: 5000, y: 6000 }, vertices: [{ x: 10000, y: 6000 }, { x: 0, y: 6000 }] },
+      { id: 'L4', drawingId: 'D', handle: '204', type: 'LINE', layer: 'A-WALL', space: 'Model', colorHex: '#fff', visible: true, bbox: { minX: 0, minY: 0, maxX: 0, maxY: 6000 }, position: { x: 0, y: 3000 }, vertices: [{ x: 0, y: 6000 }, { x: 0, y: 0 }] },
+      { id: 'L5', drawingId: 'D', handle: '205', type: 'LINE', layer: 'A-WALL', space: 'Model', colorHex: '#fff', visible: true, bbox: { minX: 5000, minY: 0, maxX: 5000, maxY: 6000 }, position: { x: 5000, y: 3000 }, vertices: [{ x: 5000, y: 1000 }, { x: 5000, y: 5000 }] },
+    ];
+    const lineCfg = extractParametricConfigFromDrawing(lineDrw);
+    expect(lineCfg.walls.filter((w) => w.exterior)).toHaveLength(4);
+    expect(lineCfg.walls.filter((w) => !w.exterior)).toHaveLength(1);
+    const qLine = evaluateParametricModelQuality(lineCfg);
+    expect(qLine.metrics.danglingEndpointCount).toBe(0);
+    expect(qLine.grade).toBe('A');
   });
 });

@@ -44,6 +44,7 @@ interface PendingConfirmAction {
   effect: 'write_derived' | 'export_file';
   routerSourceLabel: string;
   qualityScore: number;
+  blocked?: boolean;
   qualityGates: AiQualityGateItem[];
   dryRunSummary: string;
   params: Record<string, unknown>;
@@ -373,13 +374,20 @@ async function handleSendPrompt(preset?: string) {
       const { config: repairedCfg, fixesApplied } = autoRepairParametricConfig(rawDraft);
       const modelReport = evaluateParametricModelQuality(repairedCfg);
 
+      const isBlockedModel = modelReport.grade === 'BLOCKED' || modelReport.metrics.nanVertexCount > 0 || modelReport.metrics.meshCount === 0;
       const gates: AiQualityGateItem[] = [
         ...plan.qualityGates,
         {
           gate: 'geometry_closure',
           label: 'Gate 4 · 三维几何闭合、洞口碰撞与三角网格质检',
-          status: fixesApplied.length > 0 ? 'auto_fixed' : modelReport.passed ? 'pass' : 'warn',
-          detail: `三维质检评分 ${modelReport.score}/100 (${modelReport.grade}) · 构件网格 ${modelReport.metrics.meshCount} 个 / ${modelReport.metrics.triangleCount} 三角面 / 0 NaN 顶点 · 包络 ${modelReport.metrics.bboxMeters.join('×')}m${fixesApplied.length ? `（已自动修复 ${fixesApplied.length} 项：${fixesApplied.join('；')}）` : ''}`,
+          status: isBlockedModel
+            ? 'fail'
+            : fixesApplied.length > 0
+              ? 'auto_fixed'
+              : modelReport.passed
+                ? 'pass'
+                : 'warn',
+          detail: `三维质检评分 ${modelReport.score}/100 (${modelReport.grade}) · 构件网格 ${modelReport.metrics.meshCount} 个 / ${modelReport.metrics.triangleCount} 三角面 / ${modelReport.metrics.nanVertexCount} NaN 顶点 · 包络 ${modelReport.metrics.bboxMeters.join('×')}m${fixesApplied.length ? `（已自动修复 ${fixesApplied.length} 项：${fixesApplied.join('；')}）` : ''}`,
         },
       ];
       const combinedScore = Math.round((plan.qualityScore + modelReport.score) / 2);
@@ -406,6 +414,7 @@ async function handleSendPrompt(preset?: string) {
         effect: 'export_file',
         routerSourceLabel: badge,
         qualityScore: combinedScore,
+        blocked: isBlockedModel,
         qualityGates: gates,
         dryRunSummary: `三维几何门禁实测：${modelReport.metrics.meshCount} 个网格、${modelReport.metrics.triangleCount} 个三角面，包络 ${modelReport.metrics.bboxMeters.join(' × ')} m，质量等级 ${modelReport.grade}。`,
         params: previewParams,
@@ -745,7 +754,7 @@ onMounted(() => {
                     :key="g.gate + g.label"
                     style="font-size: 11px; color: #465c72; background: #e8eff6; padding: 3px 7px; border-radius: 3px"
                   >
-                    <b>[{{ g.status === 'pass' ? '通过' : g.status === 'auto_fixed' ? '自动纠偏' : '提示' }}] {{ g.label }}：</b>{{ g.detail }}
+                    <b>[{{ g.status === 'pass' ? '通过' : g.status === 'auto_fixed' ? '自动纠偏' : g.status === 'fail' ? '阻断' : '提示' }}] {{ g.label }}：</b>{{ g.detail }}
                   </div>
                 </div>
                 <div v-if="t.evidence.length > 0" style="margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px">
@@ -1052,7 +1061,9 @@ onMounted(() => {
         <div class="modal-head">
           <span>五重质量门禁预检与人工执行确认</span>
           <div style="display: flex; gap: 6px">
-            <span class="pill ok">质量评分 {{ pendingConfirmation.qualityScore }}/100</span>
+            <span class="pill" :class="pendingConfirmation.blocked ? 'warn' : 'ok'">
+              质量评分 {{ pendingConfirmation.qualityScore }}/100{{ pendingConfirmation.blocked ? ' (已阻断)' : '' }}
+            </span>
             <span class="pill warn">{{ pendingConfirmation.effect }}</span>
           </div>
         </div>
@@ -1066,9 +1077,15 @@ onMounted(() => {
             <div
               v-for="g in pendingConfirmation.qualityGates"
               :key="g.gate + g.label"
-              style="font-size: 11.5px; background: #edf3f9; border-left: 3px solid #1f7c63; padding: 5px 8px; border-radius: 3px"
+              :style="{
+                fontSize: '11.5px',
+                background: g.status === 'fail' ? '#fdf0ee' : '#edf3f9',
+                borderLeft: g.status === 'fail' ? '3px solid #c94a38' : '3px solid #1f7c63',
+                padding: '5px 8px',
+                borderRadius: '3px',
+              }"
             >
-              <b>[{{ g.status === 'pass' ? '通过' : g.status === 'auto_fixed' ? '已自动纠偏' : '提示' }}] {{ g.label }}</b>：{{ g.detail }}
+              <b>[{{ g.status === 'pass' ? '通过' : g.status === 'auto_fixed' ? '已自动纠偏' : g.status === 'fail' ? '门禁阻断' : '提示' }}] {{ g.label }}</b>：{{ g.detail }}
             </div>
           </div>
 
@@ -1083,9 +1100,10 @@ onMounted(() => {
             type="button"
             class="btn primary"
             data-testid="btn-confirm-ai-tool"
+            :disabled="pendingConfirmation.blocked"
             @click="confirmPendingExecution"
           >
-            确认参数并执行
+            {{ pendingConfirmation.blocked ? '未通过三维质量门禁（已阻断）' : '确认参数并执行' }}
           </button>
         </div>
       </div>

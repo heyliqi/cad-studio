@@ -68,6 +68,20 @@ type pdfGState struct {
 	strokeRGB [3]float64
 	fillRGB   [3]float64
 	lineWidth float64
+	fontName  string
+	fontSize  float64
+}
+
+type pdfFontCMap struct {
+	byteWidth int
+	glyphs    map[uint32]string
+}
+
+type pdfResolvedPage struct {
+	obj             *pdfRawObject
+	inheritedBox    [4]float64
+	hasInheritedBox bool
+	inheritedRes    string
 }
 
 func mulAffine(m1, m2 [6]float64) [6]float64 {
@@ -134,9 +148,10 @@ func InspectAndConvertVectorPDF(raw []byte, drawingScale float64) (*domain.PdfPr
 	expandCompressedObjectStreams(objects)
 
 	ocgNames := map[int]string{}
-	pageNums := []int{}
-	parentMediaBox := [4]float64{0, 0, 841.89, 595.28} // Default A3 landscape in pt
-	parentResources := ""
+	fallbackPageNums := []int{}
+	defaultMediaBox := [4]float64{0, 0, 841.89, 595.28} // Default A3 landscape in pt
+	fallbackParentBox := defaultMediaBox
+	fallbackParentRes := ""
 	imageCount := 0
 
 	objKeys := make([]int, 0, len(objects))
@@ -156,20 +171,32 @@ func InspectAndConvertVectorPDF(raw []byte, drawingScale float64) (*domain.PdfPr
 				ocgNames[num] = sanitizeLayerName(name)
 			}
 		}
-		if strings.Contains(dt, "/Type") && strings.Contains(dt, "/Pages") && !strings.Contains(dt, "/Type /Page/") {
+		if isPagesNodeDict(dt) {
 			if mb, ok := parseMediaBox(dt); ok {
-				parentMediaBox = mb
+				fallbackParentBox = mb
 			}
 			if strings.Contains(dt, "/Resources") {
-				parentResources = dt
+				fallbackParentRes = resolveResourcesDictText(dt, objects)
 			}
 		}
 		if isPageObjectDict(dt) {
-			pageNums = append(pageNums, num)
+			fallbackPageNums = append(fallbackPageNums, num)
 		}
 	}
 
-	pageCount := len(pageNums)
+	resolvedPages := resolveOrderedPagesFromCatalog(objects)
+	if len(resolvedPages) == 0 {
+		for _, pnum := range fallbackPageNums {
+			resolvedPages = append(resolvedPages, pdfResolvedPage{
+				obj:             objects[pnum],
+				inheritedBox:    fallbackParentBox,
+				hasInheritedBox: true,
+				inheritedRes:    fallbackParentRes,
+			})
+		}
+	}
+
+	pageCount := len(resolvedPages)
 	if pageCount == 0 {
 		return &domain.PdfPreprocessInspection{
 			IsPdf:        true,
@@ -182,8 +209,20 @@ func InspectAndConvertVectorPDF(raw []byte, drawingScale float64) (*domain.PdfPr
 		}, nil, nil
 	}
 
-	firstPage := objects[pageNums[0]]
-	mediaBox := parentMediaBox
+	activePage := resolvedPages[0]
+	// If page 1 is purely a cover/raster page without vector streams in a multi-page CAD set, prefer the first page with content streams
+	for _, cand := range resolvedPages {
+		if len(collectPageContentStreams(cand.obj.dictText, objects)) > 0 {
+			activePage = cand
+			break
+		}
+	}
+
+	firstPage := activePage.obj
+	mediaBox := defaultMediaBox
+	if activePage.hasInheritedBox {
+		mediaBox = activePage.inheritedBox
+	}
 	if mb, ok := parseMediaBox(firstPage.dictText); ok {
 		mediaBox = mb
 	}
@@ -205,26 +244,14 @@ func InspectAndConvertVectorPDF(raw []byte, drawingScale float64) (*domain.PdfPr
 	pageWidthMm := math.Round(pageWidthPt*pdfPtToMm*userUnit*100) / 100
 	pageHeightMm := math.Round(pageHeightPt*pdfPtToMm*userUnit*100) / 100
 
-	resText := firstPage.dictText
-	if !strings.Contains(resText, "/Properties") && !strings.Contains(resText, "/XObject") {
-		// Check indirect /Resources N 0 R or fallback to parentResources
-		if resObjNum := extractSingleRef(firstPage.dictText, "Resources"); resObjNum > 0 {
-			if ro, ok := objects[resObjNum]; ok {
-				resText = firstPage.dictText + "\n" + ro.dictText
-			}
-		} else if parentResources != "" {
-			resText = firstPage.dictText + "\n" + parentResources
-		}
-	} else {
-		if resObjNum := extractSingleRef(firstPage.dictText, "Resources"); resObjNum > 0 {
-			if ro, ok := objects[resObjNum]; ok {
-				resText += "\n" + ro.dictText
-			}
-		}
+	resText := resolveResourcesDictText(firstPage.dictText, objects)
+	if activePage.inheritedRes != "" {
+		resText = activePage.inheritedRes + "\n" + resText
 	}
 
 	propLayerMap := buildPropertyOCGMap(resText, objects, ocgNames)
 	xobjMap := buildNamedRefMap(resText, "XObject", objects)
+	fontMap := buildFontCMapTable(resText, objects)
 
 	contentStreams := collectPageContentStreams(firstPage.dictText, objects)
 	var combined bytes.Buffer
@@ -247,8 +274,9 @@ func InspectAndConvertVectorPDF(raw []byte, drawingScale float64) (*domain.PdfPr
 		strokeRGB: [3]float64{0.85, 0.88, 0.92},
 		fillRGB:   [3]float64{0.85, 0.88, 0.92},
 		lineWidth: 1.0,
+		fontSize:  10.0,
 	}
-	ext.executeStream(combined.Bytes(), initialState, propLayerMap, xobjMap, 0)
+	ext.executeStream(combined.Bytes(), initialState, propLayerMap, xobjMap, fontMap, 0)
 
 	detectedLayers := make([]string, 0, len(ext.layerSet))
 	for l := range ext.layerSet {
@@ -314,6 +342,9 @@ func scanIndirectObjects(raw []byte) map[int]*pdfRawObject {
 		if streamIdx >= 0 {
 			dictPart := string(chunk[:streamIdx])
 			dataStart := streamIdx + len("stream")
+			for dataStart < len(chunk) && (chunk[dataStart] == ' ' || chunk[dataStart] == '\t') {
+				dataStart++
+			}
 			if dataStart < len(chunk) && chunk[dataStart] == '\r' {
 				dataStart++
 			}
@@ -360,11 +391,11 @@ func findStreamKeyword(b []byte) int {
 			continue
 		}
 		after := pos + 6
+		for after < len(b) && (b[after] == ' ' || b[after] == '\t') {
+			after++
+		}
 		if after < len(b) && (b[after] == '\r' || b[after] == '\n') {
 			return pos
-		}
-		if after+1 < len(b) && b[after] == ' ' && (b[after+1] == '\r' || b[after+1] == '\n') {
-			return pos + 1
 		}
 		searchFrom = pos + 6
 	}
@@ -430,6 +461,26 @@ func unfilterPngPredictor(data []byte, cols int) []byte {
 			for i := 0; i < cols; i++ {
 				curRow[i] = rowBytes[i] + prevRow[i]
 			}
+		case 3: // Average (ISO 32000-1 / RFC 2083)
+			for i := 0; i < cols; i++ {
+				left := 0
+				if i > 0 {
+					left = int(curRow[i-1])
+				}
+				up := int(prevRow[i])
+				curRow[i] = rowBytes[i] + byte((left+up)/2)
+			}
+		case 4: // Paeth (ISO 32000-1 / RFC 2083)
+			for i := 0; i < cols; i++ {
+				left := 0
+				upLeft := 0
+				if i > 0 {
+					left = int(curRow[i-1])
+					upLeft = int(prevRow[i-1])
+				}
+				up := int(prevRow[i])
+				curRow[i] = rowBytes[i] + paethPredictor(left, up, upLeft)
+			}
 		default:
 			copy(curRow, rowBytes)
 		}
@@ -437,6 +488,29 @@ func unfilterPngPredictor(data []byte, cols int) []byte {
 		copy(prevRow, curRow)
 	}
 	return res
+}
+
+func paethPredictor(a, b, c int) byte {
+	p := a + b - c
+	pa := p - a
+	if pa < 0 {
+		pa = -pa
+	}
+	pb := p - b
+	if pb < 0 {
+		pb = -pb
+	}
+	pc := p - c
+	if pc < 0 {
+		pc = -pc
+	}
+	if pa <= pb && pa <= pc {
+		return byte(a)
+	}
+	if pb <= pc {
+		return byte(b)
+	}
+	return byte(c)
 }
 
 func expandCompressedObjectStreams(objects map[int]*pdfRawObject) {
@@ -500,6 +574,119 @@ func hasEncryptionObject(raw []byte, objects map[int]*pdfRawObject) bool {
 		}
 	}
 	return false
+}
+
+func isPagesNodeDict(dt string) bool {
+	idx := strings.Index(dt, "/Type")
+	if idx < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(dt[idx+5:])
+	if !strings.HasPrefix(rest, "/Pages") {
+		return false
+	}
+	after := rest[6:]
+	if len(after) == 0 {
+		return true
+	}
+	ch := after[0]
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '/' || ch == '>' || ch == '['
+}
+
+func resolveResourcesDictText(dt string, objects map[int]*pdfRawObject) string {
+	resText := dt
+	if resObjNum := extractSingleRef(dt, "Resources"); resObjNum > 0 {
+		if ro, ok := objects[resObjNum]; ok {
+			resText = dt + "\n" + ro.dictText
+		}
+	}
+	return resText
+}
+
+func resolveOrderedPagesFromCatalog(objects map[int]*pdfRawObject) []pdfResolvedPage {
+	rootPagesNum := 0
+	keys := make([]int, 0, len(objects))
+	for k := range objects {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	for _, k := range keys {
+		dt := objects[k].dictText
+		if strings.Contains(dt, "/Type") && strings.Contains(dt, "/Catalog") {
+			if pnum := extractSingleRef(dt, "Pages"); pnum > 0 {
+				rootPagesNum = pnum
+				break
+			}
+		}
+	}
+	if rootPagesNum <= 0 {
+		return nil
+	}
+
+	var out []pdfResolvedPage
+	visited := map[int]bool{}
+	var walk func(objNum int, inhBox [4]float64, hasBox bool, inhRes string)
+	walk = func(objNum int, inhBox [4]float64, hasBox bool, inhRes string) {
+		if objNum <= 0 || visited[objNum] || len(visited) > 2048 {
+			return
+		}
+		visited[objNum] = true
+		obj, ok := objects[objNum]
+		if !ok {
+			return
+		}
+		dt := obj.dictText
+		curBox := inhBox
+		curHasBox := hasBox
+		if mb, ok2 := parseMediaBox(dt); ok2 {
+			curBox = mb
+			curHasBox = true
+		}
+		curRes := inhRes
+		if strings.Contains(dt, "/Resources") {
+			rText := resolveResourcesDictText(dt, objects)
+			if curRes != "" {
+				curRes = curRes + "\n" + rText
+			} else {
+				curRes = rText
+			}
+		}
+		if isPageObjectDict(dt) {
+			out = append(out, pdfResolvedPage{
+				obj:             obj,
+				inheritedBox:    curBox,
+				hasInheritedBox: curHasBox,
+				inheritedRes:    curRes,
+			})
+			return
+		}
+		kidsIdx := strings.Index(dt, "/Kids")
+		if kidsIdx < 0 {
+			return
+		}
+		rest := strings.TrimSpace(dt[kidsIdx+len("/Kids"):])
+		var arrText string
+		if strings.HasPrefix(rest, "[") {
+			end := strings.IndexByte(rest, ']')
+			if end > 0 {
+				arrText = rest[:end]
+			} else {
+				arrText = rest
+			}
+		} else if kRef := extractLeadingRef(rest); kRef > 0 {
+			if ko, ok3 := objects[kRef]; ok3 {
+				arrText = ko.dictText
+			}
+		}
+		for _, m := range refPairRe.FindAllStringSubmatch(arrText, -1) {
+			childNum, _ := strconv.Atoi(m[1])
+			if childNum > 0 {
+				walk(childNum, curBox, curHasBox, curRes)
+			}
+		}
+	}
+	walk(rootPagesNum, [4]float64{}, false, "")
+	return out
 }
 
 func isPageObjectDict(dt string) bool {
@@ -922,6 +1109,10 @@ func readPdfHexString(src []byte, start int) ([]byte, int) {
 }
 
 func decodePdfTextBytes(b []byte) string {
+	return decodePdfTextWithFont(b, nil)
+}
+
+func decodePdfTextWithFont(b []byte, cmap *pdfFontCMap) string {
 	if len(b) == 0 {
 		return ""
 	}
@@ -933,8 +1124,45 @@ func decodePdfTextBytes(b []byte) string {
 		}
 		return strings.TrimSpace(string(utf16.Decode(u16)))
 	}
+	// Subsetted CIDFont / TrueType /ToUnicode CMap glyph decoding (ISO 32000-1 9.10.3)
+	if cmap != nil && len(cmap.glyphs) > 0 {
+		var sb strings.Builder
+		i := 0
+		for i < len(b) {
+			if cmap.byteWidth == 2 && i+1 < len(b) {
+				code := uint32(b[i])<<8 | uint32(b[i+1])
+				if mapped, ok := cmap.glyphs[code]; ok {
+					sb.WriteString(mapped)
+					i += 2
+					continue
+				}
+				// Skip unmapped 2-byte CID glyph rather than splitting into control/ASCII bytes
+				i += 2
+				continue
+			}
+			code1 := uint32(b[i])
+			if mapped, ok := cmap.glyphs[code1]; ok {
+				sb.WriteString(mapped)
+			} else if b[i] >= 32 && b[i] < 127 {
+				sb.WriteByte(b[i])
+			}
+			i++
+		}
+		return strings.TrimSpace(sb.String())
+	}
 	if utf8.Valid(b) {
-		return strings.TrimSpace(string(b))
+		// Reject strings composed solely of non-printable control bytes (< 0x20)
+		hasPrintable := false
+		for _, r := range string(b) {
+			if r >= 32 {
+				hasPrintable = true
+				break
+			}
+		}
+		if hasPrintable {
+			return strings.TrimSpace(string(b))
+		}
+		return ""
 	}
 	// Latin1 / PDFDocEncoding fallback
 	runes := make([]rune, 0, len(b))
@@ -944,6 +1172,219 @@ func decodePdfTextBytes(b []byte) string {
 		}
 	}
 	return strings.TrimSpace(string(runes))
+}
+
+var cmapHexTokenRe = regexp.MustCompile(`<([0-9A-Fa-f\s]+)>`)
+
+func decodeUtf16BeHexToString(hexStr string) (string, uint32, int, bool) {
+	clean := strings.Map(func(r rune) rune {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+			return r
+		}
+		return -1
+	}, hexStr)
+	if len(clean) == 0 {
+		return "", 0, 0, false
+	}
+	if len(clean)%2 == 1 {
+		clean = "0" + clean
+	}
+	raw, err := hex.DecodeString(clean)
+	if err != nil || len(raw) == 0 {
+		return "", 0, 0, false
+	}
+	var code uint32
+	for _, b := range raw {
+		code = (code << 8) | uint32(b)
+	}
+	if len(raw) == 1 {
+		return string(rune(raw[0])), code, 1, true
+	}
+	if len(raw)%2 == 0 {
+		u16 := make([]uint16, 0, len(raw)/2)
+		for i := 0; i+1 < len(raw); i += 2 {
+			u16 = append(u16, uint16(raw[i])<<8|uint16(raw[i+1]))
+		}
+		return string(utf16.Decode(u16)), code, len(raw), true
+	}
+	return string(raw), code, len(raw), true
+}
+
+func parseToUnicodeCMap(stream []byte) *pdfFontCMap {
+	if len(stream) == 0 {
+		return nil
+	}
+	text := string(stream)
+	cmap := &pdfFontCMap{
+		byteWidth: 1,
+		glyphs:    map[uint32]string{},
+	}
+
+	// 1. Detect 2-byte codespace range if declared (e.g. <0000> <FFFF>)
+	if csIdx := strings.Index(text, "begincodespacerange"); csIdx >= 0 {
+		csEnd := strings.Index(text[csIdx:], "endcodespacerange")
+		if csEnd > 0 {
+			for _, m := range cmapHexTokenRe.FindAllStringSubmatch(text[csIdx:csIdx+csEnd], -1) {
+				_, _, bw, ok := decodeUtf16BeHexToString(m[1])
+				if ok && bw >= 2 {
+					cmap.byteWidth = 2
+				}
+			}
+		}
+	}
+
+	// 2. Parse beginbfchar ... endbfchar pairs: <srcCode> <dstUnicodeUTF16BE>
+	searchPos := 0
+	for {
+		rel := strings.Index(text[searchPos:], "beginbfchar")
+		if rel < 0 {
+			break
+		}
+		blockStart := searchPos + rel + len("beginbfchar")
+		relEnd := strings.Index(text[blockStart:], "endbfchar")
+		if relEnd < 0 {
+			break
+		}
+		block := text[blockStart : blockStart+relEnd]
+		hexes := cmapHexTokenRe.FindAllStringSubmatch(block, -1)
+		for i := 0; i+1 < len(hexes); i += 2 {
+			_, srcCode, bw, ok1 := decodeUtf16BeHexToString(hexes[i][1])
+			dstStr, _, _, ok2 := decodeUtf16BeHexToString(hexes[i+1][1])
+			if ok1 && ok2 {
+				if bw >= 2 {
+					cmap.byteWidth = 2
+				}
+				cmap.glyphs[srcCode] = dstStr
+			}
+		}
+		searchPos = blockStart + relEnd + len("endbfchar")
+	}
+
+	// 3. Parse beginbfrange ... endbfrange entries:
+	//    Form A: <srcLo> <srcHi> <dstStartHex>
+	//    Form B: <srcLo> <srcHi> [<dst0> <dst1> ...]
+	searchPos = 0
+	for {
+		rel := strings.Index(text[searchPos:], "beginbfrange")
+		if rel < 0 {
+			break
+		}
+		blockStart := searchPos + rel + len("beginbfrange")
+		relEnd := strings.Index(text[blockStart:], "endbfrange")
+		if relEnd < 0 {
+			break
+		}
+		block := text[blockStart : blockStart+relEnd]
+		bi := 0
+		bn := len(block)
+		nextHex := func() (string, bool) {
+			for bi < bn && block[bi] != '<' {
+				bi++
+			}
+			if bi >= bn {
+				return "", false
+			}
+			end := strings.IndexByte(block[bi:], '>')
+			if end < 0 {
+				bi = bn
+				return "", false
+			}
+			h := block[bi+1 : bi+end]
+			bi += end + 1
+			return h, true
+		}
+		for bi < bn {
+			for bi < bn && (block[bi] == ' ' || block[bi] == '\t' || block[bi] == '\r' || block[bi] == '\n') {
+				bi++
+			}
+			if bi >= bn || block[bi] != '<' {
+				bi++
+				continue
+			}
+			loHex, okLo := nextHex()
+			hiHex, okHi := nextHex()
+			if !okLo || !okHi {
+				break
+			}
+			_, loCode, bwLo, vLo := decodeUtf16BeHexToString(loHex)
+			_, hiCode, bwHi, vHi := decodeUtf16BeHexToString(hiHex)
+			if !vLo || !vHi || hiCode < loCode || hiCode-loCode > 4096 {
+				continue
+			}
+			if bwLo >= 2 || bwHi >= 2 {
+				cmap.byteWidth = 2
+			}
+			for bi < bn && (block[bi] == ' ' || block[bi] == '\t' || block[bi] == '\r' || block[bi] == '\n') {
+				bi++
+			}
+			if bi < bn && block[bi] == '[' {
+				arrEnd := strings.IndexByte(block[bi:], ']')
+				if arrEnd < 0 {
+					break
+				}
+				arrHexes := cmapHexTokenRe.FindAllStringSubmatch(block[bi:bi+arrEnd], -1)
+				for idx, hm := range arrHexes {
+					code := loCode + uint32(idx)
+					if code > hiCode {
+						break
+					}
+					if dstStr, _, _, okD := decodeUtf16BeHexToString(hm[1]); okD {
+						cmap.glyphs[code] = dstStr
+					}
+				}
+				bi += arrEnd + 1
+			} else if dstHex, okDst := nextHex(); okDst {
+				dstStr, dstBaseCode, _, okD := decodeUtf16BeHexToString(dstHex)
+				if okD {
+					runes := []rune(dstStr)
+					for offset := uint32(0); offset <= hiCode-loCode; offset++ {
+						if len(runes) == 1 {
+							cmap.glyphs[loCode+offset] = string(runes[0] + rune(offset))
+						} else {
+							cmap.glyphs[loCode+offset] = string(rune(dstBaseCode + offset))
+						}
+					}
+				}
+			}
+		}
+		searchPos = blockStart + relEnd + len("endbfrange")
+	}
+
+	if len(cmap.glyphs) == 0 {
+		return nil
+	}
+	return cmap
+}
+
+func buildFontCMapTable(resText string, objects map[int]*pdfRawObject) map[string]*pdfFontCMap {
+	refs := buildNamedRefMap(resText, "Font", objects)
+	out := map[string]*pdfFontCMap{}
+	for fontTag, fontObjNum := range refs {
+		fObj, ok := objects[fontObjNum]
+		if !ok {
+			continue
+		}
+		toUniNum := extractSingleRef(fObj.dictText, "ToUnicode")
+		if toUniNum <= 0 && strings.Contains(fObj.dictText, "/DescendantFonts") {
+			for _, rm := range refPairRe.FindAllStringSubmatch(fObj.dictText, -1) {
+				rn, _ := strconv.Atoi(rm[1])
+				if dObj, ok2 := objects[rn]; ok2 {
+					if tu := extractSingleRef(dObj.dictText, "ToUnicode"); tu > 0 {
+						toUniNum = tu
+						break
+					}
+				}
+			}
+		}
+		if toUniNum > 0 {
+			if tuObj, ok2 := objects[toUniNum]; ok2 && tuObj.hasStream && len(tuObj.streamData) > 0 {
+				if parsed := parseToUnicodeCMap(tuObj.streamData); parsed != nil {
+					out[fontTag] = parsed
+				}
+			}
+		}
+	}
+	return out
 }
 
 type pdfSubpath struct {
@@ -986,6 +1427,7 @@ func (e *pdfVectorExtractor) executeStream(
 	initState pdfGState,
 	propLayers map[string]string,
 	xobjects map[string]int,
+	fonts map[string]*pdfFontCMap,
 	depth int,
 ) {
 	if depth > 6 || len(streamBytes) == 0 {
@@ -993,6 +1435,9 @@ func (e *pdfVectorExtractor) executeStream(
 	}
 	tokens := tokenizePdfStream(streamBytes)
 	state := initState
+	if state.fontSize <= 0 {
+		state.fontSize = 10.0
+	}
 	var stateStack []pdfGState
 	var mcLayerStack []string
 
@@ -1004,8 +1449,14 @@ func (e *pdfVectorExtractor) executeStream(
 	inText := false
 	textMatrix := [6]float64{1, 0, 0, 1, 0, 0}
 	textLineMatrix := [6]float64{1, 0, 0, 1, 0, 0}
-	fontSize := 10.0
 	textLeading := 12.0
+
+	activeFontCMap := func() *pdfFontCMap {
+		if state.fontName == "" || fonts == nil {
+			return nil
+		}
+		return fonts[state.fontName]
+	}
 
 	var args []pdfToken
 	popNums := func(want int) ([]float64, bool) {
@@ -1087,6 +1538,9 @@ func (e *pdfVectorExtractor) executeStream(
 					mmPts = append(mmPts, mp)
 				}
 			}
+			if closed && len(mmPts) >= 3 && math.Hypot(mmPts[0].x-mmPts[len(mmPts)-1].x, mmPts[0].y-mmPts[len(mmPts)-1].y) <= 0.05 {
+				mmPts = mmPts[:len(mmPts)-1]
+			}
 			if len(mmPts) < 2 {
 				continue
 			}
@@ -1114,7 +1568,7 @@ func (e *pdfVectorExtractor) executeStream(
 		if scaleFactor < 1e-4 {
 			scaleFactor = 1.0
 		}
-		heightMm := math.Max(120.0, math.Abs(fontSize)*scaleFactor*e.ptToModelMm*0.78)
+		heightMm := math.Max(120.0, math.Abs(state.fontSize)*scaleFactor*e.ptToModelMm*0.78)
 		rotRad := math.Atan2(fullM[1], fullM[0])
 		rotDeg := rotRad * 180.0 / math.Pi
 
@@ -1296,7 +1750,10 @@ func (e *pdfVectorExtractor) executeStream(
 			inText = false
 		case "Tf":
 			if len(args) >= 1 && args[len(args)-1].kind == tokNumber {
-				fontSize = args[len(args)-1].num
+				state.fontSize = args[len(args)-1].num
+			}
+			if len(args) >= 2 && args[len(args)-2].kind == tokName {
+				state.fontName = args[len(args)-2].str
 			}
 		case "TL":
 			if nums, ok := popNums(1); ok {
@@ -1327,28 +1784,29 @@ func (e *pdfVectorExtractor) executeStream(
 			textMatrix = textLineMatrix
 		case "Tj":
 			if inText && len(args) >= 1 && args[len(args)-1].kind == tokString {
-				emitTextString(decodePdfTextBytes(args[len(args)-1].bytes))
+				emitTextString(decodePdfTextWithFont(args[len(args)-1].bytes, activeFontCMap()))
 			}
 		case "'":
 			if inText && len(args) >= 1 && args[len(args)-1].kind == tokString {
 				tr := [6]float64{1, 0, 0, 1, 0, -textLeading}
 				textLineMatrix = mulAffine(tr, textLineMatrix)
 				textMatrix = textLineMatrix
-				emitTextString(decodePdfTextBytes(args[len(args)-1].bytes))
+				emitTextString(decodePdfTextWithFont(args[len(args)-1].bytes, activeFontCMap()))
 			}
 		case "\"":
 			if inText && len(args) >= 1 && args[len(args)-1].kind == tokString {
 				tr := [6]float64{1, 0, 0, 1, 0, -textLeading}
 				textLineMatrix = mulAffine(tr, textLineMatrix)
 				textMatrix = textLineMatrix
-				emitTextString(decodePdfTextBytes(args[len(args)-1].bytes))
+				emitTextString(decodePdfTextWithFont(args[len(args)-1].bytes, activeFontCMap()))
 			}
 		case "TJ":
 			if inText && len(args) >= 1 && args[len(args)-1].kind == tokArray {
 				var sb strings.Builder
+				curCMap := activeFontCMap()
 				for _, item := range args[len(args)-1].items {
 					if item.kind == tokString {
-						sb.WriteString(decodePdfTextBytes(item.bytes))
+						sb.WriteString(decodePdfTextWithFont(item.bytes, curCMap))
 					} else if item.kind == tokNumber && item.num < -180 {
 						sb.WriteByte(' ')
 					}
@@ -1366,29 +1824,41 @@ func (e *pdfVectorExtractor) executeStream(
 						if fm, ok3 := parseFormMatrix(xObj.dictText); ok3 {
 							subState.ctm = mulAffine(fm, subState.ctm)
 						}
+						xResText := resolveResourcesDictText(xObj.dictText, e.objects)
 						subProps := propLayers
-						if strings.Contains(xObj.dictText, "/Properties") {
+						if strings.Contains(xResText, "/Properties") {
 							merged := map[string]string{}
 							for k, v := range propLayers {
 								merged[k] = v
 							}
-							for k, v := range buildPropertyOCGMap(xObj.dictText, e.objects, e.ocgNames) {
+							for k, v := range buildPropertyOCGMap(xResText, e.objects, e.ocgNames) {
 								merged[k] = v
 							}
 							subProps = merged
 						}
 						subXObjs := xobjects
-						if strings.Contains(xObj.dictText, "/XObject") {
+						if strings.Contains(xResText, "/XObject") {
 							merged := map[string]int{}
 							for k, v := range xobjects {
 								merged[k] = v
 							}
-							for k, v := range buildNamedRefMap(xObj.dictText, "XObject", e.objects) {
+							for k, v := range buildNamedRefMap(xResText, "XObject", e.objects) {
 								merged[k] = v
 							}
 							subXObjs = merged
 						}
-						e.executeStream(xObj.streamData, subState, subProps, subXObjs, depth+1)
+						subFonts := fonts
+						if strings.Contains(xResText, "/Font") {
+							merged := map[string]*pdfFontCMap{}
+							for k, v := range fonts {
+								merged[k] = v
+							}
+							for k, v := range buildFontCMapTable(xResText, e.objects) {
+								merged[k] = v
+							}
+							subFonts = merged
+						}
+						e.executeStream(xObj.streamData, subState, subProps, subXObjs, subFonts, depth+1)
 					}
 				}
 			}

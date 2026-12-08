@@ -30,11 +30,51 @@ func (b *DwgBridge) IsConfigured() bool {
 	return b != nil && strings.TrimSpace(b.CommandTemplate) != ""
 }
 
+func splitCommandTemplate(raw string) []string {
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else if ch == '\\' && quote == '"' && i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\\') {
+				i++
+				cur.WriteByte(raw[i])
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			inTok = true
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			if inTok {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+		inTok = true
+	}
+	if inTok {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
 func (b *DwgBridge) ProbeBinary() bool {
 	if !b.IsConfigured() {
 		return false
 	}
-	tokens := strings.Fields(b.CommandTemplate)
+	tokens := splitCommandTemplate(b.CommandTemplate)
 	if len(tokens) == 0 {
 		return false
 	}
@@ -49,13 +89,13 @@ func (b *DwgBridge) ConvertToDerivedDxf(parentCtx context.Context, inputDwgPath,
 	if err := os.MkdirAll(filepath.Dir(outputDxfPath), 0o755); err != nil {
 		return err
 	}
-	tokens := strings.Fields(b.CommandTemplate)
+	tokens := splitCommandTemplate(b.CommandTemplate)
 	if len(tokens) == 0 {
 		return fmt.Errorf("empty converter command")
 	}
 
-	// Stage an isolated workspace so directory-oriented converters (e.g. ODAFileConverter)
-	// never scan unrelated blobs and always run in a clean sandbox.
+	// Always stage an isolated workspace so external converters never receive live immutable blobs/ paths
+	// and never leave partial/corrupted files at outputDxfPath if conversion fails or times out.
 	workRoot, err := os.MkdirTemp("", "cad-dwg-bridge-*")
 	if err != nil {
 		return err
@@ -72,24 +112,19 @@ func (b *DwgBridge) ConvertToDerivedDxf(parentCtx context.Context, inputDwgPath,
 	}
 
 	inputName := filepath.Base(inputDwgPath)
+	if !strings.HasSuffix(strings.ToLower(inputName), ".dwg") {
+		inputName += ".dwg"
+	}
 	inputStem := strings.TrimSuffix(inputName, filepath.Ext(inputName))
 	stagedInput := filepath.Join(inDir, inputName)
-	if err := copyReadOnlyFile(inputDwgPath, stagedInput); err != nil {
+	if err := copyFileToPath(inputDwgPath, stagedInput, 0o444); err != nil {
 		return fmt.Errorf("stage input dwg: %w", err)
 	}
 	stagedOutput := filepath.Join(outDir, inputStem+".dxf")
 
-	usesDirPlaceholders := strings.Contains(b.CommandTemplate, "{input_dir}") || strings.Contains(b.CommandTemplate, "{output_dir}")
-	effectiveInput := inputDwgPath
-	effectiveOutput := outputDxfPath
-	if usesDirPlaceholders {
-		effectiveInput = stagedInput
-		effectiveOutput = stagedOutput
-	}
-
 	replacer := strings.NewReplacer(
-		"{input}", effectiveInput,
-		"{output}", effectiveOutput,
+		"{input}", stagedInput,
+		"{output}", stagedOutput,
 		"{input_dir}", inDir,
 		"{output_dir}", outDir,
 		"{input_name}", inputName,
@@ -104,10 +139,10 @@ func (b *DwgBridge) ConvertToDerivedDxf(parentCtx context.Context, inputDwgPath,
 		args = append(args, replacer.Replace(tokens[i]))
 	}
 	if !replacedInput {
-		args = append(args, effectiveInput)
+		args = append(args, stagedInput)
 	}
 	if !replacedOutput {
-		args = append(args, effectiveOutput)
+		args = append(args, stagedOutput)
 	}
 
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
@@ -120,9 +155,9 @@ func (b *DwgBridge) ConvertToDerivedDxf(parentCtx context.Context, inputDwgPath,
 		return fmt.Errorf("external dwg converter failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// 1. Check direct outputDxfPath first
-	if info, statErr := os.Stat(outputDxfPath); statErr == nil && info.Size() > 0 {
-		return nil
+	// 1. Check stagedOutput first
+	if info, statErr := os.Stat(stagedOutput); statErr == nil && info.Size() > 0 {
+		return atomicInstallDerivedFile(stagedOutput, outputDxfPath)
 	}
 
 	// 2. Otherwise locate generated .dxf inside outDir or inDir (for directory-mode tools like ODAFileConverter or dwg2dxf default cwd output)
@@ -137,10 +172,7 @@ func (b *DwgBridge) ConvertToDerivedDxf(parentCtx context.Context, inputDwgPath,
 			}
 			cand := filepath.Join(searchDir, ent.Name())
 			if info, sErr := os.Stat(cand); sErr == nil && info.Size() > 0 {
-				if copyErr := copyReadOnlyFile(cand, outputDxfPath); copyErr != nil {
-					return copyErr
-				}
-				return nil
+				return atomicInstallDerivedFile(cand, outputDxfPath)
 			}
 		}
 	}
@@ -148,7 +180,7 @@ func (b *DwgBridge) ConvertToDerivedDxf(parentCtx context.Context, inputDwgPath,
 	return fmt.Errorf("external dwg converter produced no output DXF file")
 }
 
-func copyReadOnlyFile(src, dst string) error {
+func copyFileToPath(src, dst string, perm os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -164,7 +196,43 @@ func copyReadOnlyFile(src, dst string) error {
 		_ = out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, perm)
+}
+
+func atomicInstallDerivedFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(dst), ".derived-*.dxf.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	in, err := os.Open(src)
+	if err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	defer in.Close()
+
+	if _, err := io.Copy(tmpFile, in); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o444)
+	return os.Rename(tmpPath, dst)
 }
 
 // ListSupportedConverterProfiles returns verified GitHub open-source & free external CLI DWG->DXF converter options.

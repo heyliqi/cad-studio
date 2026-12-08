@@ -3,10 +3,13 @@ package server_test
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/heyliqi/cad-studio/apps/api/internal/ai"
 	"github.com/heyliqi/cad-studio/apps/api/internal/converter"
 	"github.com/heyliqi/cad-studio/apps/api/internal/domain"
 	"github.com/heyliqi/cad-studio/apps/api/internal/seed"
@@ -533,5 +537,266 @@ func TestDirectoryModeDwgConverterProfilesAndGroundedQualityGatedAiRouter(t *tes
 	redirProbeResp.Body.Close()
 	if redirProbe.Reachable || !strings.Contains(redirProbe.Message, "安全策略拦截") {
 		t.Fatalf("expected HTTP 302 redirect SSRF to 169.254.169.254 to be blocked, got %+v", redirProbe)
+	}
+}
+
+func pngFilterAverageAndPaeth(raw []byte, cols int) []byte {
+	for len(raw)%cols != 0 {
+		raw = append(raw, ' ')
+	}
+	rows := len(raw) / cols
+	var out []byte
+	prev := make([]byte, cols)
+	for r := 0; r < rows; r++ {
+		cur := raw[r*cols : (r+1)*cols]
+		if r%2 == 0 {
+			// Filter 3: Average
+			out = append(out, 3)
+			for i := 0; i < cols; i++ {
+				left := 0
+				if i > 0 {
+					left = int(cur[i-1])
+				}
+				up := int(prev[i])
+				out = append(out, cur[i]-byte((left+up)/2))
+			}
+		} else {
+			// Filter 4: Paeth
+			out = append(out, 4)
+			for i := 0; i < cols; i++ {
+				left, upLeft := 0, 0
+				if i > 0 {
+					left = int(cur[i-1])
+					upLeft = int(prev[i-1])
+				}
+				up := int(prev[i])
+				p := left + up - upLeft
+				pa := p - left
+				if pa < 0 {
+					pa = -pa
+				}
+				pb := p - up
+				if pb < 0 {
+					pb = -pb
+				}
+				pc := p - upLeft
+				if pc < 0 {
+					pc = -pc
+				}
+				var pr byte
+				if pa <= pb && pa <= pc {
+					pr = byte(left)
+				} else if pb <= pc {
+					pr = byte(up)
+				} else {
+					pr = byte(upLeft)
+				}
+				out = append(out, cur[i]-pr)
+			}
+		}
+		copy(prev, cur)
+	}
+	return out
+}
+
+func TestPdfToUnicodeKidsOrderPngPredictorDwgAtomicAndAiEdgeGates(t *testing.T) {
+	// 1. PDF edge cases:
+	//    - /Catalog -> /Pages -> /Kids [8 0 R 3 0 R] where Page 1 has HIGHER object ID (8) than Page 2 (3)!
+	//    - Object 8 (Page 1) is packed inside a /FlateDecode + /Predictor 15 (PNG filters 3 Average & 4 Paeth) /ObjStm!
+	//    - Subsetted CID/TrueType font /F_SUB with 2-byte /ToUnicode CMap (beginbfchar + beginbfrange) & trailing spaces after "stream  \n"!
+	obj8Dict := `<< /Type /Page /Parent 2 0 R /Contents 9 0 R /Resources << /Font << /F_SUB 6 0 R >> >> >>`
+	objStmHeader := "8 0 "
+	objStmPlain := []byte(objStmHeader + obj8Dict)
+	const cols = 16
+	filtered := pngFilterAverageAndPaeth(objStmPlain, cols)
+	var zBuf bytes.Buffer
+	zw := zlib.NewWriter(&zBuf)
+	_, _ = zw.Write(filtered)
+	_ = zw.Close()
+
+	cmapStream := `/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfchar
+<0001> <673A>
+<0002> <623F>
+endbfchar
+2 beginbfrange
+<0010> <0012> [<4E00> <4E8C> <4E09>]
+<0020> <0022> <0041>
+endbfrange
+endcmap`
+
+	// Page 1 content stream (obj 9) draws vector box + 2-byte CID glyphs <0001000200100020> -> "机房一A"
+	page1Stream := "20 20 m 220 20 l 220 120 l 20 120 l h S\nBT /F_SUB 10 Tf 1 0 0 1 40 60 Tm <0001000200100020> Tj ET\n"
+	// Page 2 (lower obj ID 3!) has different text "(WRONG_PAGE_2)" to prove /Kids [8 0 R 3 0 R] ordering is respected
+	page2Stream := "10 10 m 50 10 l S\nBT /F2 10 Tf 1 0 0 1 15 15 Tm (WRONG_PAGE_2) Tj ET\n"
+
+	var pdf bytes.Buffer
+	pdf.WriteString("%PDF-1.5\n")
+	pdf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	pdf.WriteString("2 0 obj\n<< /Type /Pages /Kids [8 0 R 3 0 R] /Count 2 /MediaBox [0 0 600 400] >>\nendobj\n")
+	pdf.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+	pdf.WriteString(fmt.Sprintf("4 0 obj\n<< /Length %d >>\nstream  \n%s\nendstream\nendobj\n", len(page2Stream), page2Stream))
+	pdf.WriteString(fmt.Sprintf("5 0 obj\n<< /Type /ObjStm /N 1 /First %d /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns %d >> >>\nstream\n", len(objStmHeader), cols))
+	pdf.Write(zBuf.Bytes())
+	pdf.WriteString("\nendstream\nendobj\n")
+	pdf.WriteString("6 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /SubsetSimHei /ToUnicode 7 0 R >>\nendobj\n")
+	pdf.WriteString(fmt.Sprintf("7 0 obj\n<< /Length %d >>\nstream   \r\n%s\r\nendstream\nendobj\n", len(cmapStream), cmapStream))
+	pdf.WriteString(fmt.Sprintf("9 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n", len(page1Stream), page1Stream))
+	pdf.WriteString("%%EOF\n")
+
+	info, dxfOut, pErr := converter.InspectAndConvertVectorPDF(pdf.Bytes(), 100)
+	if pErr != nil || info == nil || !info.IsVectorReady {
+		t.Fatalf("expected Predictor 15 ObjStm + ToUnicode CMap PDF to parse cleanly, err=%v info=%+v", pErr, info)
+	}
+	if info.PageCount != 2 {
+		t.Fatalf("expected 2 pages from /Catalog /Kids tree, got %d", info.PageCount)
+	}
+	dxfStr := string(dxfOut)
+	if !strings.Contains(dxfStr, "机房一A") {
+		t.Fatalf("expected /ToUnicode CMap 2-byte glyphs <0001000200100020> to decode to '机房一A', got DXF:\n%s", dxfStr)
+	}
+	if strings.Contains(dxfStr, "WRONG_PAGE_2") {
+		t.Fatalf("expected /Kids [8 0 R 3 0 R] to extract Page 1 (obj 8), NOT lower-numbered obj 3!")
+	}
+
+	// 2. Quoted converter path with spaces, read-only sandbox staging (never exposing blobs/ path), and non-destructive failed re-conversion!
+	spaceDir := filepath.Join(t.TempDir(), "converter dir with spaces")
+	_ = os.MkdirAll(spaceDir, 0o755)
+	convScript := filepath.Join(spaceDir, "quoted_dwg2dxf.sh")
+	flagFailFile := filepath.Join(spaceDir, "force_fail")
+	dxfFixture, _ := os.ReadFile("../../../../tests/fixtures/find-blocks.dxf")
+	fixtureCopy := filepath.Join(spaceDir, "sample.dxf")
+	_ = os.WriteFile(fixtureCopy, dxfFixture, 0o644)
+	// Script asserts $1 is NOT inside blobs/ (must be isolated sandbox!) and exits 1 when force_fail exists
+	scriptSrc := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in *blobs/*) echo 'LEAKED_BLOB_PATH' >&2; exit 9;; esac\nif [ -f %q ]; then exit 2; fi\ncp %q \"$2\"\n", flagFailFile, fixtureCopy)
+	if err := os.WriteFile(convScript, []byte(scriptSrc), 0o755); err != nil {
+		t.Fatalf("write quoted converter script: %v", err)
+	}
+
+	ts, _, _ := setupTestServer(t, fmt.Sprintf("%q \"{input}\" \"{output}\"", convScript))
+	dwgBytes := append([]byte("AC1032"), make([]byte, 64)...)
+	uResp, uRaw := uploadMultipart(t, ts.URL+"/api/v1/projects/PRJ-001/resources/upload", "sandbox_check.dwg", dwgBytes, nil)
+	if uResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload sandbox_check.dwg failed: %d %s", uResp.StatusCode, string(uRaw))
+	}
+	var upDwg struct {
+		Version domain.ResourceVersion `json:"version"`
+	}
+	_ = json.Unmarshal(uRaw, &upDwg)
+	if upDwg.Version.ParseStatus != "converted" || upDwg.Version.DerivedRenderURL == "" {
+		t.Fatalf("expected quoted sandbox converter to succeed, got %+v", upDwg.Version)
+	}
+
+	// Now force subsequent re-conversion to FAIL and verify previously converted derived DXF is STILL intact (not deleted!)
+	_ = os.WriteFile(flagFailFile, []byte("1"), 0o644)
+	reConvResp, _ := http.Post(ts.URL+"/api/v1/versions/"+upDwg.Version.ID+"/convert-dwg", "application/json", bytes.NewBufferString(`{}`))
+	if reConvResp.StatusCode == http.StatusOK {
+		t.Fatalf("expected forced converter failure to return 400")
+	}
+	reConvResp.Body.Close()
+
+	stillOkResp, err := http.Get(ts.URL + upDwg.Version.DerivedRenderURL)
+	if err != nil || stillOkResp.StatusCode != http.StatusOK {
+		t.Fatalf("CRITICAL: failed re-conversion destroyed existing derived DXF! status=%v err=%v", stillOkResp.StatusCode, err)
+	}
+	stillBytes, _ := io.ReadAll(stillOkResp.Body)
+	stillOkResp.Body.Close()
+	if len(stillBytes) < 100 {
+		t.Fatalf("expected existing derived DXF content to remain intact, got %d bytes", len(stillBytes))
+	}
+
+	// 3. Socket-layer DNS Rebinding & IPv4-mapped IPv6 SSRF validation (ValidateResolvedIP)
+	for _, badIP := range []string{
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"100.100.100.200",
+		"::ffff:100.100.100.200",
+		"fd00:ec2::254",
+		"0.0.0.0",
+		"::",
+	} {
+		if err := ai.ValidateResolvedIP(net.ParseIP(badIP), "external"); err == nil {
+			t.Fatalf("expected resolved SSRF IP %s to be blocked even in external mode!", badIP)
+		}
+	}
+	if err := ai.ValidateResolvedIP(net.ParseIP("8.8.8.8"), "intranet"); err == nil {
+		t.Fatalf("expected DNS rebinding of intranet hostname to public IP 8.8.8.8 to be blocked at socket layer!")
+	}
+	if err := ai.ValidateResolvedIP(net.ParseIP("127.0.0.1"), "intranet"); err != nil {
+		t.Fatalf("expected loopback 127.0.0.1 to be permitted in intranet mode: %v", err)
+	}
+
+	// 4. Bare root BaseURL (without /v1), prose {braces} before fenced JSON, native OpenAI tool_calls, and MinQualityScore threshold enforcement!
+	edgeMode := "prose_braces_fenced"
+	edgeLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "expected normalized /v1/chat/completions, got "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch edgeMode {
+		case "prose_braces_fenced":
+			_, _ = w.Write([]byte("{\"model\":\"qwen2.5\",\"choices\":[{\"message\":{\"content\":\"<think>思考图层 {A-WALL} 与 {E-CCTV}</think>根据图纸中的 {E-CCTV} 图层，输出如下：\\n```json\\n{\\\"intentSummary\\\":\\\"提取监控点位\\\",\\\"toolName\\\":\\\"run_deterministic_device_extraction\\\",\\\"params\\\":{\\\"layerPattern\\\":\\\"E-CCTV\\\",\\\"labelRadiusM\\\":2.0}}\\n```\"}}]}"))
+		case "native_tool_calls":
+			_, _ = w.Write([]byte(`{"model":"gpt-4o-mini","choices":[{"message":{"content":null,"tool_calls":[{"function":{"name":"run_deterministic_space_extraction","arguments":"{\"layerPattern\":\"A-ROOM\"}"}}]}}]}`))
+		case "low_score_hallucination":
+			// Hallucinates layer (-5) + mm radius (-4) => score 91 < minQualityScore 95!
+			_, _ = w.Write([]byte(`{"model":"qwen2.5","choices":[{"message":{"content":"{\"intentSummary\":\"提取设备\",\"toolName\":\"run_deterministic_device_extraction\",\"params\":{\"layerPattern\":\"GHOST_LAYER\",\"labelRadiusM\":3000}}"}}]}`))
+		}
+	}))
+	defer edgeLLM.Close()
+
+	// Note: pass bare edgeLLM.URL WITHOUT "/v1" and set minQualityScore = 95!
+	putEdgeCfg := fmt.Sprintf(`{"mode":"hybrid_auto","networkScope":"intranet","baseUrl":%q,"model":"qwen2.5","minQualityScore":95}`, edgeLLM.URL)
+	reqCfg, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/ai/config", bytes.NewBufferString(putEdgeCfg))
+	respCfg, _ := http.DefaultClient.Do(reqCfg)
+	if respCfg.StatusCode != http.StatusOK {
+		t.Fatalf("PUT bare baseUrl ai/config failed: %d", respCfg.StatusCode)
+	}
+	respCfg.Body.Close()
+
+	digestJSON := `{"resourceVersionId":"VER-1","fileName":"f1.dxf","fileType":"DXF","unit":"mm","calibrated":true,"spanMeters":[36,14],"entityCount":50,"layers":[{"name":"E-CCTV","entityCount":8,"role":"device"},{"name":"A-ROOM","entityCount":5,"role":"room"}]}`
+
+	// 4a. Prose {E-CCTV} before ```json ... ``` + bare BaseURL -> must parse cleanly as llm_grounded with score 100!
+	pA, _ := http.Post(ts.URL+"/api/v1/ai/plan", "application/json", bytes.NewBufferString(`{"projectId":"PRJ-001","prompt":"提取监控","drawingDigest":`+digestJSON+`}`))
+	var resA domain.AiPlanResponse
+	_ = json.NewDecoder(pA.Body).Decode(&resA)
+	pA.Body.Close()
+	if resA.Source != "llm_grounded" || resA.QualityScore != 100 || resA.ToolName != "run_deterministic_device_extraction" {
+		t.Fatalf("expected prose+fenced JSON on bare root URL to succeed with score 100, got %+v", resA)
+	}
+
+	// 4b. Native OpenAI tool_calls (content: null) -> must wrap Function.Name + Arguments cleanly!
+	edgeMode = "native_tool_calls"
+	pB, _ := http.Post(ts.URL+"/api/v1/ai/plan", "application/json", bytes.NewBufferString(`{"projectId":"PRJ-001","prompt":"提取房间面积","drawingDigest":`+digestJSON+`}`))
+	var resB domain.AiPlanResponse
+	_ = json.NewDecoder(pB.Body).Decode(&resB)
+	pB.Body.Close()
+	if resB.Source != "llm_grounded" || resB.ToolName != "run_deterministic_space_extraction" || resB.ValidatedParams["layerPattern"] != "A-ROOM" {
+		t.Fatalf("expected native tool_calls to succeed, got %+v", resB)
+	}
+
+	// 4c. Score 91 < minQualityScore 95 -> must trigger deterministic_fallback in hybrid_auto, and reject in llm_strict!
+	edgeMode = "low_score_hallucination"
+	pC, _ := http.Post(ts.URL+"/api/v1/ai/plan", "application/json", bytes.NewBufferString(`{"projectId":"PRJ-001","prompt":"提取监控摄像机","drawingDigest":`+digestJSON+`}`))
+	var resC domain.AiPlanResponse
+	_ = json.NewDecoder(pC.Body).Decode(&resC)
+	pC.Body.Close()
+	if resC.Source != "deterministic_fallback" || !strings.Contains(resC.FallbackReason, "低于最低放行阈值") {
+		t.Fatalf("expected score 91 < minQualityScore 95 to trigger deterministic_fallback, got %+v", resC)
+	}
+
+	strictCfg := fmt.Sprintf(`{"mode":"llm_strict","networkScope":"intranet","baseUrl":%q,"model":"qwen2.5","minQualityScore":95}`, edgeLLM.URL)
+	reqStrict, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/ai/config", bytes.NewBufferString(strictCfg))
+	respStrict, _ := http.DefaultClient.Do(reqStrict)
+	respStrict.Body.Close()
+
+	pD, _ := http.Post(ts.URL+"/api/v1/ai/plan", "application/json", bytes.NewBufferString(`{"projectId":"PRJ-001","prompt":"提取监控摄像机","drawingDigest":`+digestJSON+`}`))
+	pD.Body.Close()
+	if pD.StatusCode == http.StatusOK {
+		t.Fatalf("expected score 91 < minQualityScore 95 to be rejected in llm_strict mode!")
 	}
 }

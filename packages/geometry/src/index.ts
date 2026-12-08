@@ -1152,6 +1152,60 @@ export function extractParametricConfigFromDrawing(
     drawing.layers.filter((l) => /PLOT|SITE|PARCEL|LAND|GREEN|PLAZA|REDLINE|地块|红线|绿地|广场/i.test(l.name)).map((l) => l.name)
   );
 
+  // Pre-scan wallLayer polylines & bounding extents so we accurately distinguish
+  // outer perimeter walls (exterior=true) from interior core loops / partitions (exterior=false),
+  // including drawings whose outer walls are drawn with LINE segments instead of LWPOLYLINE.
+  let primaryWallPolyHandle = '';
+  let maxWallPolySpanArea = -1;
+  let wallExtMinX = Infinity, wallExtMaxX = -Infinity, wallExtMinY = Infinity, wallExtMaxY = -Infinity;
+  for (const e of drawing.entities) {
+    if (!e.vertices || e.vertices.length < 2) continue;
+    const isCurtainEnt = curtainLayers.has(e.layer);
+    if (e.layer !== wallLayer && !isCurtainEnt) continue;
+    let eMinX = Infinity, eMaxX = -Infinity, eMinY = Infinity, eMaxY = -Infinity;
+    for (const pt of e.vertices) {
+      const mx = pt.x * scale - cx;
+      const my = pt.y * scale - cy;
+      eMinX = Math.min(eMinX, mx);
+      eMaxX = Math.max(eMaxX, mx);
+      eMinY = Math.min(eMinY, my);
+      eMaxY = Math.max(eMaxY, my);
+    }
+    wallExtMinX = Math.min(wallExtMinX, eMinX);
+    wallExtMaxX = Math.max(wallExtMaxX, eMaxX);
+    wallExtMinY = Math.min(wallExtMinY, eMinY);
+    wallExtMaxY = Math.max(wallExtMaxY, eMaxY);
+    if (!isCurtainEnt && (e.type === 'LWPOLYLINE' || e.type === 'POLYLINE')) {
+      const spanArea = (eMaxX - eMinX) * (eMaxY - eMinY);
+      if (spanArea > maxWallPolySpanArea) {
+        maxWallPolySpanArea = spanArea;
+        primaryWallPolyHandle = e.handle;
+      }
+    }
+  }
+  const hasWallPolyline = primaryWallPolyHandle !== '';
+  const isOnOuterWallPerimeter = (ax: number, ay: number, bx: number, by: number): boolean => {
+    if (!Number.isFinite(wallExtMinX)) return true;
+    const tol = 0.25;
+    const onWest = Math.abs(ax - wallExtMinX) <= tol && Math.abs(bx - wallExtMinX) <= tol;
+    const onEast = Math.abs(ax - wallExtMaxX) <= tol && Math.abs(bx - wallExtMaxX) <= tol;
+    const onSouth = Math.abs(ay - wallExtMinY) <= tol && Math.abs(by - wallExtMinY) <= tol;
+    const onNorth = Math.abs(ay - wallExtMaxY) <= tol && Math.abs(by - wallExtMaxY) <= tol;
+    if (onWest || onEast || onSouth || onNorth) return true;
+    // Diagonal/angled outer line touching two outer boundary sides
+    const touchesA =
+      Math.abs(ax - wallExtMinX) <= tol ||
+      Math.abs(ax - wallExtMaxX) <= tol ||
+      Math.abs(ay - wallExtMinY) <= tol ||
+      Math.abs(ay - wallExtMaxY) <= tol;
+    const touchesB =
+      Math.abs(bx - wallExtMinX) <= tol ||
+      Math.abs(bx - wallExtMaxX) <= tol ||
+      Math.abs(by - wallExtMinY) <= tol ||
+      Math.abs(by - wallExtMaxY) <= tol;
+    return touchesA && touchesB;
+  };
+
   const walls: ParametricWallSpec[] = [];
   const roads: ParametricRoadSpec[] = [];
   const plots: ParametricPlotSpec[] = [];
@@ -1228,20 +1282,25 @@ export function extractParametricConfigFromDrawing(
         sourceHandle: e.handle,
       });
     } else if (e.type === 'LINE') {
+      const x1 = Number((e.vertices[0].x * scale - cx).toFixed(3));
+      const y1 = Number((e.vertices[0].y * scale - cy).toFixed(3));
+      const x2 = Number((e.vertices[1].x * scale - cx).toFixed(3));
+      const y2 = Number((e.vertices[1].y * scale - cy).toFixed(3));
+      const isExtLine = isCurtainEnt || (!hasWallPolyline && isOnOuterWallPerimeter(x1, y1, x2, y2));
       walls.push({
         id: `W${String(wSeq++).padStart(2, '0')}`,
-        name: `${isCurtainEnt ? '幕墙段' : '墙段'} ${e.handle}`,
-        x1: Number((e.vertices[0].x * scale - cx).toFixed(3)),
-        y1: Number((e.vertices[0].y * scale - cy).toFixed(3)),
-        x2: Number((e.vertices[1].x * scale - cx).toFixed(3)),
-        y2: Number((e.vertices[1].y * scale - cy).toFixed(3)),
-        exterior: isCurtainEnt,
+        name: `${isCurtainEnt ? '幕墙段' : isExtLine ? '外墙段' : '墙段'} ${e.handle}`,
+        x1,
+        y1,
+        x2,
+        y2,
+        exterior: isExtLine,
         bulge: 0,
         isCurtain: isCurtainEnt,
         sourceHandle: e.handle,
       });
     } else if (e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') {
-      if (!isCurtainEnt && walls.filter((w) => w.exterior && !w.isCurtain).length >= 4) continue;
+      const isOuterPoly = isCurtainEnt || e.handle === primaryWallPolyHandle;
       const pts = e.vertices;
       const count = e.closed ? pts.length : pts.length - 1;
       for (let i = 0; i < count; i++) {
@@ -1253,12 +1312,12 @@ export function extractParametricConfigFromDrawing(
             : 0;
         walls.push({
           id: `W${String(wSeq++).padStart(2, '0')}`,
-          name: `${isCurtainEnt ? '幕墙段' : '外墙段'} ${i + 1} (${e.handle})`,
+          name: `${isCurtainEnt ? '幕墙段' : isOuterPoly ? '外墙段' : '内墙段'} ${i + 1} (${e.handle})`,
           x1: Number((a.x * scale - cx).toFixed(3)),
           y1: Number((a.y * scale - cy).toFixed(3)),
           x2: Number((b.x * scale - cx).toFixed(3)),
           y2: Number((b.y * scale - cy).toFixed(3)),
-          exterior: true,
+          exterior: isOuterPoly,
           bulge: segBulge,
           isCurtain: isCurtainEnt,
           sourceHandle: e.handle,
@@ -1371,12 +1430,23 @@ export function extractParametricConfigFromDrawing(
  */
 function buildThickClippedPolygonGeometry(poly: Vec3Plain[], normalXZ: { x: number; z: number }, thicknessM: number): THREE.BufferGeometry | null {
   if (poly.length < 3 || thicknessM < 0.01) return null;
+  // Ensure polygon winding faces +normalXZ so front, back, and rim triangles form an outward-oriented manifold solid
+  let ordered = poly;
+  {
+    const ux = poly[1].x - poly[0].x, uy = poly[1].y - poly[0].y, uz = poly[1].z - poly[0].z;
+    const vx = poly[2].x - poly[0].x, vy = poly[2].y - poly[0].y, vz = poly[2].z - poly[0].z;
+    const cxN = uy * vz - uz * vy;
+    const czN = ux * vy - uy * vx;
+    if (cxN * normalXZ.x + czN * normalXZ.z < 0) {
+      ordered = [...poly].reverse();
+    }
+  }
   const halfT = thicknessM / 2;
   const ox = normalXZ.x * halfT;
   const oz = normalXZ.z * halfT;
 
-  const front = poly.map((p) => ({ x: p.x + ox, y: p.y, z: p.z + oz }));
-  const back = poly.map((p) => ({ x: p.x - ox, y: p.y, z: p.z - oz }));
+  const front = ordered.map((p) => ({ x: p.x + ox, y: p.y, z: p.z + oz }));
+  const back = ordered.map((p) => ({ x: p.x - ox, y: p.y, z: p.z - oz }));
 
   const positions: number[] = [];
   const pushTri = (a: Vec3Plain, b: Vec3Plain, c: Vec3Plain) => {
@@ -1388,12 +1458,12 @@ function buildThickClippedPolygonGeometry(poly: Vec3Plain[], normalXZ: { x: numb
   };
 
   // Fan triangulation of convex clipped polygon (Sutherland-Hodgman on convex quad produces convex polygon)
-  for (let i = 1; i + 1 < poly.length; i++) {
+  for (let i = 1; i + 1 < ordered.length; i++) {
     pushTri(front[0], front[i], front[i + 1]);
     pushTri(back[0], back[i + 1], back[i]);
   }
-  for (let i = 0; i < poly.length; i++) {
-    const j = (i + 1) % poly.length;
+  for (let i = 0; i < ordered.length; i++) {
+    const j = (i + 1) % ordered.length;
     pushTri(front[i], back[i], back[j]);
     pushTri(front[i], back[j], front[j]);
   }
@@ -1735,41 +1805,46 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
       // Plane 2 (South half z >= centerZ): y + tanA * z - (eaveY + tanA * worldMaxZ) <= 0
       roofPlanes.push({ n: { x: 0, y: 1, z: tanA }, d: -(eaveY + tanA * worldMaxZ) });
 
-      // Sloped roof deck slabs with eave overhang
+      // Sloped roof deck slabs with eave overhang.
+      // Note: In Three.js right-handed space, R_x(theta) maps local (0, 0, +z) -> (0, -z*sin(theta), +z*cos(theta)).
+      // Therefore northDeck (ridge at +z_local) requires rotation.x = -pitchRad, and southDeck (ridge at -z_local) requires +pitchRad.
       const halfSpanOver = spanZ / 2 + overhang;
-      const slopeLen = halfSpanOver / Math.cos((pitchDeg * Math.PI) / 180);
       const pitchRad = (pitchDeg * Math.PI) / 180;
+      const slopeLen = halfSpanOver / Math.cos(pitchRad);
       const deckThick = 0.16;
       const ridgeY = eaveY + maxRidgeDelta;
+      const deckMidY = ridgeY - (halfSpanOver * tanA) / 2 + (deckThick / 2) * Math.cos(pitchRad);
 
       const northDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, deckThick, slopeLen), matRoofTile);
       northDeck.name = 'Roof_GableSlope_North';
-      northDeck.position.set(centerX, ridgeY - (halfSpanOver * tanA) / 2 + deckThick / 2, centerZ - halfSpanOver / 2);
-      northDeck.rotation.x = pitchRad;
+      northDeck.position.set(centerX, deckMidY, centerZ - halfSpanOver / 2);
+      northDeck.rotation.x = -pitchRad;
       roofGroup.add(northDeck);
 
       const southDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, deckThick, slopeLen), matRoofTile);
       southDeck.name = 'Roof_GableSlope_South';
-      southDeck.position.set(centerX, ridgeY - (halfSpanOver * tanA) / 2 + deckThick / 2, centerZ + halfSpanOver / 2);
-      southDeck.rotation.x = -pitchRad;
+      southDeck.position.set(centerX, deckMidY, centerZ + halfSpanOver / 2);
+      southDeck.rotation.x = pitchRad;
       roofGroup.add(southDeck);
 
       const ridgeCap = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2 + 0.08, 0.22, 0.28), matMullion);
       ridgeCap.name = 'Roof_RidgeCap';
-      ridgeCap.position.set(centerX, ridgeY + 0.1, centerZ);
+      ridgeCap.position.set(centerX, ridgeY + deckThick * Math.cos(pitchRad) + 0.04, centerZ);
       roofGroup.add(ridgeCap);
     } else if (roofType === 'shed') {
       maxRidgeDelta = spanZ * tanA;
-      // Single mono-pitch roof plane rising from worldMaxZ (south eave) toward worldMinZ (north high eave)
+      // Single mono-pitch roof plane rising from worldMaxZ (south low eave) toward worldMinZ (north high eave)
       roofPlanes.push({ n: { x: 0, y: 1, z: tanA }, d: -(eaveY + tanA * worldMaxZ) });
 
       const fullSpanOver = spanZ + overhang * 2;
-      const slopeLen = fullSpanOver / Math.cos((pitchDeg * Math.PI) / 180);
       const pitchRad = (pitchDeg * Math.PI) / 180;
-      const shedDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, 0.18, slopeLen), matRoofTile);
+      const slopeLen = fullSpanOver / Math.cos(pitchRad);
+      const deckThick = 0.18;
+      const shedDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, deckThick, slopeLen), matRoofTile);
       shedDeck.name = 'Roof_ShedSlope';
-      shedDeck.position.set(centerX, eaveY + maxRidgeDelta / 2 + 0.12, centerZ);
-      shedDeck.rotation.x = -pitchRad;
+      shedDeck.position.set(centerX, eaveY + maxRidgeDelta / 2 + (deckThick / 2) * Math.cos(pitchRad), centerZ);
+      // North end is -z_local (high) and south end is +z_local (low) -> rotation.x = +pitchRad
+      shedDeck.rotation.x = pitchRad;
       roofGroup.add(shedDeck);
     } else {
       // 'hip' (4-way pitched hip roof)
@@ -2273,7 +2348,20 @@ export function autoRepairParametricConfig(input: ParametricBuildingConfig): {
     cfg.floors[0].visible = true;
     fixes.push('自动启用首层可见性');
   }
+  const finiteNum = (v: unknown, fallback: number): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
+
   for (const f of cfg.floors) {
+    if (!Number.isFinite(f.heightM) || !Number.isFinite(f.wallHeightM) || !Number.isFinite(f.wallThicknessM) || !Number.isFinite(f.slabThicknessM)) {
+      fixes.push(`修复楼层 ${f.id} 非法 NaN 尺寸参数`);
+    }
+    f.heightM = finiteNum(f.heightM, 3.6);
+    f.wallHeightM = finiteNum(f.wallHeightM, 3.2);
+    f.wallThicknessM = finiteNum(f.wallThicknessM, 0.24);
+    f.slabThicknessM = finiteNum(f.slabThicknessM, 0.22);
+
     if (f.heightM >= 100) {
       f.heightM = Number((f.heightM / 1000).toFixed(2));
       fixes.push(`将楼层 ${f.id} 毫米层高自动折算为 ${f.heightM} m`);
@@ -2306,31 +2394,46 @@ export function autoRepairParametricConfig(input: ParametricBuildingConfig): {
     fixes.push('检测到毫米级墙体坐标跨度，已自动缩放 0.001 折算为米制');
   }
 
-  // 3. Remove degenerate zero-length walls & clamp extreme arc bulges
+  // 3. Remove degenerate zero-length / NaN walls & clamp extreme arc bulges
   const beforeWallCount = cfg.walls.length;
-  cfg.walls = cfg.walls.filter((w) => Math.hypot(w.x2 - w.x1, w.y2 - w.y1) >= 0.05);
+  cfg.walls = cfg.walls.filter(
+    (w) =>
+      Number.isFinite(w.x1) &&
+      Number.isFinite(w.y1) &&
+      Number.isFinite(w.x2) &&
+      Number.isFinite(w.y2) &&
+      Math.hypot(w.x2 - w.x1, w.y2 - w.y1) >= 0.05
+  );
   if (cfg.walls.length < beforeWallCount) {
     fixes.push(`清理 ${beforeWallCount - cfg.walls.length} 条零长度退化墙段`);
   }
   for (const w of cfg.walls) {
-    if (w.bulge !== undefined && Math.abs(w.bulge) > 1.5) {
+    if (w.bulge !== undefined && !Number.isFinite(w.bulge)) {
+      w.bulge = 0;
+    } else if (w.bulge !== undefined && Math.abs(w.bulge) > 1.5) {
       w.bulge = Number((Math.sign(w.bulge) * 1.2).toFixed(3));
       fixes.push(`收敛墙段 ${w.id} 过大曲率 bulge 至 ${w.bulge}`);
     }
   }
 
-  // 4. Snap small exterior wall endpoint gaps (<= 1.2m) to close perimeter
+  // 4. Snap small exterior wall endpoint gaps (<= 1.2m) on BOTH start (x1,y1) and end (x2,y2) vertices to close perimeter
   for (let i = 0; i < cfg.walls.length; i++) {
     const wA = cfg.walls[i];
     if (!wA.exterior) continue;
-    // Check end of wA (x2, y2)
-    const connectedEnd = cfg.walls.some(
-      (wB, j) =>
-        i !== j &&
-        wB.exterior &&
-        (Math.hypot(wA.x2 - wB.x1, wA.y2 - wB.y1) <= 0.05 || Math.hypot(wA.x2 - wB.x2, wA.y2 - wB.y2) <= 0.05)
-    );
-    if (!connectedEnd) {
+    for (const which of ['end', 'start'] as const) {
+      const px = which === 'end' ? wA.x2 : wA.x1;
+      const py = which === 'end' ? wA.y2 : wA.y1;
+      const otherSelfX = which === 'end' ? wA.x1 : wA.x2;
+      const otherSelfY = which === 'end' ? wA.y1 : wA.y2;
+
+      const isConnected = cfg.walls.some(
+        (wB, j) =>
+          i !== j &&
+          wB.exterior &&
+          (Math.hypot(px - wB.x1, py - wB.y1) <= 0.15 || Math.hypot(px - wB.x2, py - wB.y2) <= 0.15)
+      );
+      if (isConnected) continue;
+
       let bestDist = 1.2;
       let snapTarget: { x: number; y: number } | null = null;
       for (let j = 0; j < cfg.walls.length; j++) {
@@ -2340,17 +2443,24 @@ export function autoRepairParametricConfig(input: ParametricBuildingConfig): {
           { x: wB.x1, y: wB.y1 },
           { x: wB.x2, y: wB.y2 },
         ]) {
-          const d = Math.hypot(wA.x2 - cand.x, wA.y2 - cand.y);
-          if (d > 0.05 && d <= bestDist) {
+          // Never collapse wA onto a zero-length segment
+          if (Math.hypot(cand.x - otherSelfX, cand.y - otherSelfY) < 0.1) continue;
+          const d = Math.hypot(px - cand.x, py - cand.y);
+          if (d > 0.15 && d <= bestDist) {
             bestDist = d;
             snapTarget = cand;
           }
         }
       }
       if (snapTarget) {
-        wA.x2 = snapTarget.x;
-        wA.y2 = snapTarget.y;
-        fixes.push(`自动吸附闭合外墙 ${wA.id} 悬空端点 (间隙 ${bestDist.toFixed(2)} m)`);
+        if (which === 'end') {
+          wA.x2 = snapTarget.x;
+          wA.y2 = snapTarget.y;
+        } else {
+          wA.x1 = snapTarget.x;
+          wA.y1 = snapTarget.y;
+        }
+        fixes.push(`自动吸附闭合外墙 ${wA.id} 悬空${which === 'start' ? '起' : '终'}点 (间隙 ${bestDist.toFixed(2)} m)`);
       }
     }
   }
@@ -2360,23 +2470,30 @@ export function autoRepairParametricConfig(input: ParametricBuildingConfig): {
   const repairedOpenings: ParametricOpeningSpec[] = [];
   const cursorByWall = new Map<string, number>();
 
-  for (const op of [...cfg.openings].sort((a, b) => a.offsetM - b.offsetM)) {
+  for (const op of [...cfg.openings].sort((a, b) => finiteNum(a.offsetM, 0) - finiteNum(b.offsetM, 0))) {
     const host = cfg.walls.find((w) => w.id === op.wallId);
     if (!host) {
       fixes.push(`移除宿主墙不存在的无效洞口 ${op.id}`);
       continue;
     }
+    const rawOffset = finiteNum(op.offsetM, 0.5);
+    const rawWidth = finiteNum(op.widthM, 1.2);
+    const rawSill = finiteNum(op.sillM, op.kind === 'door' ? 0 : 0.9);
+    const rawHeight = finiteNum(op.heightM, op.kind === 'door' ? 2.2 : 1.5);
     const wLen = wallEffectiveLengthM(host);
     const minCursor = cursorByWall.get(op.wallId) ?? 0.15;
     if (wLen - minCursor < 0.5) {
       fixes.push(`移除超出墙段 ${host.id} 剩余空间的碰撞洞口 ${op.id}`);
       continue;
     }
-    const newOffset = Number(Math.max(minCursor, Math.min(op.offsetM, wLen - 0.5)).toFixed(2));
-    const newWidth = Number(Math.max(0.4, Math.min(op.widthM, wLen - newOffset - 0.15)).toFixed(2));
-    const newSill = Number(Math.max(0, Math.min(op.sillM, minWallH - 0.6)).toFixed(2));
-    const newHeight = Number(Math.max(0.5, Math.min(op.heightM, minWallH - newSill - 0.05)).toFixed(2));
+    const newOffset = Number(Math.max(minCursor, Math.min(rawOffset, wLen - 0.5)).toFixed(2));
+    const newWidth = Number(Math.max(0.4, Math.min(rawWidth, wLen - newOffset - 0.15)).toFixed(2));
+    const newSill = Number(Math.max(0, Math.min(rawSill, minWallH - 0.6)).toFixed(2));
+    const newHeight = Number(Math.max(0.5, Math.min(rawHeight, minWallH - newSill - 0.05)).toFixed(2));
     if (
+      !Number.isFinite(op.offsetM) ||
+      !Number.isFinite(op.widthM) ||
+      !Number.isFinite(op.heightM) ||
       Math.abs(newOffset - op.offsetM) > 0.01 ||
       Math.abs(newWidth - op.widthM) > 0.01 ||
       Math.abs(newHeight - op.heightM) > 0.01
@@ -2396,8 +2513,8 @@ export function autoRepairParametricConfig(input: ParametricBuildingConfig): {
 
   // 6. Roof pitch clamp
   if (cfg.roofType && cfg.roofType !== 'flat') {
-    const p = cfg.roofPitchDeg ?? 22;
-    if (p < 5 || p > 48) {
+    const p = finiteNum(cfg.roofPitchDeg, 22);
+    if (!Number.isFinite(cfg.roofPitchDeg) || p < 5 || p > 48) {
       cfg.roofPitchDeg = Math.max(8, Math.min(45, p));
       fixes.push(`调整斜屋顶坡角至安全区间 ${cfg.roofPitchDeg}°`);
     }

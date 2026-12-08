@@ -170,11 +170,46 @@ func ClassifyEndpointScope(rawURL string) string {
 		return "intranet"
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		if ip.IsLoopback() || ip.IsPrivate() || isCarrierGradeIntranetIP(ip) {
 			return "intranet"
 		}
 	}
 	return "external"
+}
+
+func isCarrierGradeIntranetIP(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	// RFC 6598 100.64.0.0/10 shared intranet space, explicitly excluding Alibaba Cloud metadata 100.100.100.200
+	if v4.Equal(net.IPv4(100, 100, 100, 200)) {
+		return false
+	}
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+}
+
+// ValidateResolvedIP enforces socket-layer SSRF & DNS-Rebinding defenses on resolved net.IP targets.
+func ValidateResolvedIP(ip net.IP, allowedScope string) error {
+	if len(ip) == 0 {
+		return fmt.Errorf("安全策略拦截：目标 IP 地址为空")
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.Equal(net.IPv4(100, 100, 100, 200)) || strings.EqualFold(ip.String(), "fd00:ec2::254") {
+		return fmt.Errorf("安全策略拦截：禁止将链路指向或解析至云主机元数据地址 %s", ip.String())
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return fmt.Errorf("安全策略拦截：禁止访问链路本地、多播或未指定地址 %s", ip.String())
+	}
+	if allowedScope == "intranet" && !ip.IsLoopback() && !ip.IsPrivate() && !isCarrierGradeIntranetIP(ip) {
+		return fmt.Errorf("安全策略拦截：内网锁定模式下禁止连接解析至公网的目标地址 %s", ip.String())
+	}
+	return nil
 }
 
 func ValidateEndpointSafety(rawURL string, allowedScope string) error {
@@ -193,8 +228,8 @@ func ValidateEndpointSafety(rawURL string, allowedScope string) error {
 		return fmt.Errorf("安全策略拦截：禁止将链路指向云主机元数据地址 %s", host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("安全策略拦截：禁止访问链路本地或未指定地址 %s", host)
+		if err := ValidateResolvedIP(ip, allowedScope); err != nil {
+			return err
 		}
 	}
 	detectedScope := ClassifyEndpointScope(rawURL)
@@ -260,6 +295,42 @@ func extractChoiceContentText(content any, reasoning string, toolArgs string) st
 	return reasoning
 }
 
+func formatToolCallPayload(toolName, rawArgs string) string {
+	toolName = strings.TrimSpace(toolName)
+	rawArgs = strings.TrimSpace(rawArgs)
+	if toolName == "" {
+		return rawArgs
+	}
+	var parsed map[string]any
+	if rawArgs != "" {
+		_ = json.Unmarshal([]byte(rawArgs), &parsed)
+	}
+	if parsed == nil {
+		parsed = map[string]any{}
+	}
+	if existing, ok := parsed["toolName"].(string); ok && strings.TrimSpace(existing) != "" {
+		b, _ := json.Marshal(parsed)
+		return string(b)
+	}
+	wrapped := map[string]any{
+		"toolName": toolName,
+		"params":   parsed,
+	}
+	b, _ := json.Marshal(wrapped)
+	return string(b)
+}
+
+func normalizeChatCompletionsEndpoint(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(trimmed, "/chat/completions") {
+		return trimmed
+	}
+	if u, err := url.Parse(trimmed); err == nil && (u.Path == "" || u.Path == "/") {
+		return trimmed + "/v1/chat/completions"
+	}
+	return trimmed + "/chat/completions"
+}
+
 func callOpenAICompatible(parentCtx context.Context, cfg domain.AiRouterConfig, sysPrompt, userPrompt string, maxTokens int) (string, string, int64, error) {
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		return "", "", 0, fmt.Errorf("尚未配置模型接口 Base URL")
@@ -268,10 +339,7 @@ func callOpenAICompatible(parentCtx context.Context, cfg domain.AiRouterConfig, 
 		return "", "", 0, err
 	}
 
-	endpoint := strings.TrimRight(cfg.BaseURL, "/")
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
-		endpoint += "/chat/completions"
-	}
+	endpoint := normalizeChatCompletionsEndpoint(cfg.BaseURL)
 
 	payload := openAIChatRequest{
 		Model: cfg.Model,
@@ -301,7 +369,35 @@ func callOpenAICompatible(parentCtx context.Context, cfg domain.AiRouterConfig, 
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.APIKey))
 	}
 
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			host, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			ipAddrs, lookupErr := net.DefaultResolver.LookupIPAddr(dialCtx, host)
+			if lookupErr != nil || len(ipAddrs) == 0 {
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				return nil, fmt.Errorf("无法解析模型网关域名 %s", host)
+			}
+			for _, ipa := range ipAddrs {
+				if vErr := ValidateResolvedIP(ipa.IP, cfg.NetworkScope); vErr != nil {
+					return nil, vErr
+				}
+			}
+			// Dial the validated IP literal directly to prevent DNS Rebinding TOCTOU races
+			pinned := net.JoinHostPort(ipAddrs[0].IP.String(), port)
+			return dialer.DialContext(dialCtx, network, pinned)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
 	client := &http.Client{
+		Transport: transport,
 		CheckRedirect: func(redirectReq *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return fmt.Errorf("安全策略拦截：模型接口重定向次数过多")
@@ -337,11 +433,11 @@ func callOpenAICompatible(parentCtx context.Context, cfg domain.AiRouterConfig, 
 		modelEcho = cfg.Model
 	}
 	msg := parsed.Choices[0].Message
-	toolArgs := ""
+	toolPayload := ""
 	if len(msg.ToolCalls) > 0 {
-		toolArgs = msg.ToolCalls[0].Function.Arguments
+		toolPayload = formatToolCallPayload(msg.ToolCalls[0].Function.Name, msg.ToolCalls[0].Function.Arguments)
 	}
-	return extractChoiceContentText(msg.Content, msg.ReasoningContent, toolArgs), modelEcho, latency, nil
+	return extractChoiceContentText(msg.Content, msg.ReasoningContent, toolPayload), modelEcho, latency, nil
 }
 
 func ProbeConnection(ctx context.Context, cfg domain.AiRouterConfig) domain.AiConnectionProbeResult {
@@ -544,6 +640,9 @@ func validateAndGateLLMPlan(
 	if score < 0 {
 		score = 0
 	}
+	if score < minScore {
+		return nil, fmt.Errorf("模型输出质量评分 %d/100 低于最低放行阈值 %d/100", score, minScore)
+	}
 
 	return &domain.AiPlanResponse{
 		Source:               "llm_grounded",
@@ -557,7 +656,7 @@ func validateAndGateLLMPlan(
 		RequiresConfirmation: effect != "readonly",
 		ValidatedParams:      validatedParams,
 		QualityScore:         score,
-		QualityPassed:        score >= minScore,
+		QualityPassed:        true,
 		QualityGates:         gates,
 	}, nil
 }
@@ -854,48 +953,95 @@ func buildDeterministicLocalPlan(prompt string, digest *domain.AiDrawingContextD
 	}
 }
 
+var fencedJsonBlockRe = regexp.MustCompile("(?s)```(?:json|JSON)?\\s*(\\{.*?\\})\\s*```")
+
 func extractFirstJSONObject(raw string) (map[string]any, error) {
 	cleaned := thinkTagRe.ReplaceAllString(raw, "")
-	start := strings.IndexByte(cleaned, '{')
-	if start < 0 {
-		return nil, fmt.Errorf("未在模型输出中找到 JSON 对象起始符 '{'")
+	if idxOpen := strings.Index(cleaned, "<think>"); idxOpen >= 0 && !strings.Contains(cleaned[idxOpen:], "</think>") {
+		// If truncated <think> block appears before any JSON fence, still inspect remainder after <think>
+		cleaned = cleaned[:idxOpen] + "\n" + cleaned[idxOpen+len("<think>"):]
 	}
-	depth := 0
-	inStr := false
-	esc := false
-	end := -1
-	for i := start; i < len(cleaned); i++ {
-		ch := cleaned[i]
-		if inStr {
-			if esc {
-				esc = false
-			} else if ch == '\\' {
-				esc = true
-			} else if ch == '"' {
-				inStr = false
+
+	// 1. Prefer markdown fenced ```json { ... } ``` blocks when valid
+	for _, fm := range fencedJsonBlockRe.FindAllStringSubmatch(cleaned, -1) {
+		var cand map[string]any
+		if err := json.Unmarshal([]byte(fm[1]), &cand); err == nil && len(cand) > 0 {
+			if cand["toolName"] != nil || cand["status"] != nil {
+				return cand, nil
 			}
+		}
+	}
+
+	// 2. Scan all balanced {...} substrings so prose containing {layerName} before the JSON object never breaks extraction
+	var firstValid map[string]any
+	var lastSyntaxErr error
+	foundBrace := false
+
+	for searchFrom := 0; searchFrom < len(cleaned); {
+		rel := strings.IndexByte(cleaned[searchFrom:], '{')
+		if rel < 0 {
+			break
+		}
+		foundBrace = true
+		start := searchFrom + rel
+		depth := 0
+		inStr := false
+		esc := false
+		end := -1
+		for i := start; i < len(cleaned); i++ {
+			ch := cleaned[i]
+			if inStr {
+				if esc {
+					esc = false
+				} else if ch == '\\' {
+					esc = true
+				} else if ch == '"' {
+					inStr = false
+				}
+				continue
+			}
+			if ch == '"' {
+				inStr = true
+			} else if ch == '{' {
+				depth++
+			} else if ch == '}' {
+				depth--
+				if depth == 0 {
+					end = i + 1
+					break
+				}
+			}
+		}
+		if end <= start {
+			lastSyntaxErr = fmt.Errorf("JSON 对象大括号未闭合")
+			searchFrom = start + 1
 			continue
 		}
-		if ch == '"' {
-			inStr = true
-		} else if ch == '{' {
-			depth++
-		} else if ch == '}' {
-			depth--
-			if depth == 0 {
-				end = i + 1
-				break
+		var cand map[string]any
+		if err := json.Unmarshal([]byte(cleaned[start:end]), &cand); err == nil {
+			if cand["toolName"] != nil || cand["status"] != nil {
+				return cand, nil
 			}
+			if firstValid == nil {
+				firstValid = cand
+			}
+			searchFrom = end
+		} else {
+			lastSyntaxErr = fmt.Errorf("JSON 语法解析错误: %w", err)
+			searchFrom = start + 1
 		}
 	}
-	if end <= start {
-		return nil, fmt.Errorf("JSON 对象大括号未闭合")
+
+	if firstValid != nil {
+		return firstValid, nil
 	}
-	var out map[string]any
-	if err := json.Unmarshal([]byte(cleaned[start:end]), &out); err != nil {
-		return nil, fmt.Errorf("JSON 语法解析错误: %w", err)
+	if !foundBrace {
+		return nil, fmt.Errorf("未在模型输出中找到 JSON 对象起始符 '{'")
 	}
-	return out, nil
+	if lastSyntaxErr != nil {
+		return nil, lastSyntaxErr
+	}
+	return nil, fmt.Errorf("未能从模型响应中提取合法 JSON 对象")
 }
 
 func parsePromptFloorCount(prompt string, fallback int) int {

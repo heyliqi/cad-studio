@@ -255,6 +255,13 @@ async function exportSemanticJsonArtifact() {
 }
 
 async function ingestGlbAndOpenInM03() {
+  const q = qualityReport.value ?? evaluateParametricModelQuality(store.parametricConfig);
+  qualityReport.value = q;
+  if (q.grade === 'BLOCKED') {
+    store.showToast('模型质量门禁拦截：存在非法量纲或空网格，请先点击「一键自动修复几何」');
+    sheetTab.value = 'quality';
+    return;
+  }
   const glbBuf = lastGlbBuffer.value ?? (await exportParametricBuildingGlb(store.parametricConfig));
   const base = store.parametricConfig.sourceFileName.replace(/\.[^.]+$/, '');
   const file = new File([glbBuf], `${base}_${visibleFloorCount.value}F_model.glb`, {
@@ -327,7 +334,7 @@ onBeforeUnmount(() => {
             @change="switchSourceDrawingResource(($event.target as HTMLSelectElement).value)"
           >
             <option
-              v-for="r in store.drawingResources.filter((x) => x.format === 'DXF' || x.versions?.[0]?.parseStatus === 'converted')"
+              v-for="r in store.drawingResources.filter((x) => x.format === 'DXF' || (x.versions?.find((v) => v.id === x.currentVersionId) ?? x.versions?.[0])?.parseStatus === 'converted')"
               :key="r.id"
               :value="r.id"
             >
