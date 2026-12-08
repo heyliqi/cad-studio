@@ -261,7 +261,7 @@ test.describe('CAD Studio Real Full-Stack & Offline Engine Acceptance', () => {
     // 5. M01 Extensions & Open-Source License / GitHub Free Converter Catalog
     await page.getByTestId('tab-manage').click();
     await page.getByTestId('m01-nav-extensions').click();
-    await expect(page.locator('.page-main')).toContainText('Apache-2.0（首选推荐）');
+    await expect(page.locator('.page-main')).toContainText('Apache-2.0（正式生效）');
     await expect(page.locator('.page-main')).toContainText('ACadSharp');
 
     expect(externalUrls).toEqual([]);

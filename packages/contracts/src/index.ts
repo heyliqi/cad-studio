@@ -730,7 +730,7 @@ export function inspectDwgHeaderBytes(bytes: Uint8Array, converterAvailable = fa
       converterAvailable,
       complianceNote: converterAvailable
         ? '已配置进程隔离外部 DWG 转换器，自动生成派生 DXF 进行渲染，原始 DWG 保持只读不可变。'
-        : '已识别真实 DWG 二进制版本头并完成不可变入库。因 LibreDWG 为 GPL-3.0 强传染许可且仓库尚未确定开源许可证，默认构建未内置 GPL DWG WASM；可通过配置进程隔离转换命令 CAD_DWG_CONVERTER_CMD 或上传配套 DXF 直接渲染。',
+        : '已识别真实 DWG 二进制版本头并完成不可变入库。本仓库采用 Apache-2.0 宽松开源许可证，为避免 LibreDWG (GPL-3.0) 强传染风险，默认构建未内置 GPL DWG WASM；可通过配置进程隔离转换命令 CAD_DWG_CONVERTER_CMD 或上传配套 DXF 直接渲染。',
     };
   }
   return {

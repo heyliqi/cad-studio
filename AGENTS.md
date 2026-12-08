@@ -22,7 +22,7 @@
    - 坐标、长度、面积、体积、数量统计、连通拓扑及三维几何生成必须由确定性程序执行。
    - AI 仅负责意图理解、规则草案生成、受控工具调用与结果解释；所有写操作及成果输出必须经过参数预览、人工确认与执行审计（`AuditRecord`）。
 5. **严格的开源许可证与合规门禁**
-   - 本仓库尚未确定正式开源许可证；未经项目所有者书面确认，**不得擅自添加根目录 `LICENSE` 文件**，**不得引入 GPL-3.0 / AGPL-3.0 强传染性代码或默认打包依赖**（包括严禁直接复制 `CAD-Lab` GPL-3.0 源码、严禁默认内置打包 `@mlightcad/libredwg-converter` / `@mlightcad/libredwg-web` GPL-3.0 组件）。
+   - 本仓库经项目所有者确认正式采用 **`Apache-2.0`** 开源许可证（根目录 `LICENSE`）；为保持 `Apache-2.0` 纯净合规边界，**严禁引入 GPL-3.0 / AGPL-3.0 强传染性代码或默认打包依赖**（包括严禁直接复制 `CAD-Lab` GPL-3.0 源码、严禁默认内置打包 `@mlightcad/libredwg-converter` / `@mlightcad/libredwg-web` GPL-3.0 组件）。
    - 所有新增第三方依赖必须同步登记至 `THIRD_PARTY_NOTICES.md`。
 6. **诚实的状态分级与真实测试**
    - 所有功能在 `TASKS.md` 与 `docs/progress/feature-status-matrix.md` 中必须严格区分：`仅设计`、`原型模拟`、`技术验证通过`、`真实功能实现`、`测试通过`、`正式可用`。

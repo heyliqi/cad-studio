@@ -425,7 +425,7 @@ func InspectDwgHeader(sample []byte, converterAvailable bool) *DwgHeaderInspecti
 		if !ok {
 			rel = "AutoCAD DWG (" + magic + ")"
 		}
-		note := "已识别真实 DWG 版本头并完成不可变入库。因开源 LibreDWG 为 GPL-3.0 强传染许可且本仓库尚未选定许可证，默认未内置 GPL DWG WASM；可通过环境变量 CAD_DWG_CONVERTER_CMD 配置进程隔离转换器或上传配套 DXF 直接渲染。"
+		note := "已识别真实 DWG 版本头并完成不可变入库。本仓库采用 Apache-2.0 宽松开源许可证，为避免开源 LibreDWG (GPL-3.0) 强传染风险，默认未内置 GPL DWG WASM；可通过环境变量 CAD_DWG_CONVERTER_CMD 配置进程隔离免费转换器或上传配套 DXF 直接渲染。"
 		if converterAvailable {
 			note = "已通过进程隔离外部转换器生成派生 DXF 供前端真实引擎渲染，原始 DWG 文件保持只读不可变。"
 		}

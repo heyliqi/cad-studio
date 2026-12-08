@@ -766,8 +766,8 @@ async function handleRestoreCatalogJson(ev: Event) {
 
         <div class="card">
           <div class="card-head">
-            <span>本项目开源许可证推荐方案（待项目所有者确认后写入根 LICENSE）</span>
-            <span class="pill warn">合规门禁保护中</span>
+            <span>本项目正式开源许可证（Apache-2.0 已确认生效 · 根目录 LICENSE）</span>
+            <span class="pill ok">Apache-2.0 正式开源</span>
           </div>
           <table class="data-table">
             <thead>
@@ -781,7 +781,7 @@ async function handleRestoreCatalogJson(ev: Event) {
             </thead>
             <tbody>
               <tr>
-                <td><b>Apache-2.0（首选推荐）</b></td>
+                <td><b>Apache-2.0（正式生效）</b></td>
                 <td><span class="pill ok">100% 兼容</span></td>
                 <td>极高（允许政企/集成商二开与私有部署）</td>
                 <td><b>内置明确专利授权与反诉保护</b></td>

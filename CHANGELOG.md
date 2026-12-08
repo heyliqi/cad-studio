@@ -5,8 +5,8 @@
 ## [0.3.0] - 2026-12-07（`develop` 分支深化演进）
 
 ### 新增（Added）
-- **开源许可证评估与 GitHub 免费外挂 DWG 转换器沙箱体系（`ADR-004`, `scripts/converters/`）**：
-  - 完成项目开源许可证合规对比（首选推荐 `Apache-2.0`，确认前严格保持不擅自创建根 `LICENSE` 文件），梳理并对接 `DomCR/ACadSharp`（MIT）、`monozukuri-ai/ezdwg`（MIT）、`LibreDWG/libredwg` CLI、`LibreCAD/libdxfrw` CLI 与 `ODAFileConverter` 5 套免费外挂转换方案。
+- **开源许可证正式落库与 GitHub 免费外挂 DWG 转换器沙箱体系（`LICENSE`, `ADR-004`, `scripts/converters/`）**：
+  - 经项目所有者确认，正式采用 **`Apache-2.0`** 开源许可证（写入根目录 `LICENSE` 与 `package.json`），梳理并对接 `DomCR/ACadSharp`（MIT）、`monozukuri-ai/ezdwg`（MIT）、`LibreDWG/libredwg` CLI、`LibreCAD/libdxfrw` CLI 与 `ODAFileConverter` 5 套免费外挂转换方案。
   - 升级 `apps/api/internal/converter/dwg_bridge.go` 支持 `{input}`、`{output}`、`{input_dir}`、`{output_dir}`、`{input_name}`、`{input_stem}` 临时沙箱隔离转换、可执行文件探测与 `POST /api/v1/versions/{versionId}/convert-dwg` 按需触发端点。
 - **纯 Go 洁净室 PDF 矢量工程图预处理器（`apps/api/internal/converter/pdf_vector.go`）**：
   - 零第三方依赖解析 ISO 32000-1 矢量 PDF（支持 `/FlateDecode`、PNG Predictor、`/ObjStm`、`/OCG` 原始 CAD 图层名还原、仿射变换矩阵栈、直线/矩形/三次贝塞尔曲线采样与 UTF-16BE 中文标注），自动输出标准 `AC1015` 派生 DXF 接入 M02/M04/M06/M07 全链路，支持 `1:N` 比例尺在线无损重标定，并诚实拦截扫描位图与加密 PDF。

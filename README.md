@@ -58,7 +58,7 @@ cad-studio/
 
 ## 三、许可证治理与离线内网运行边界
 
-1. **开源许可证选型建议与决策门禁（详见 [`ADR-004`](./docs/decisions/ADR-004-open-source-license-and-dwg-converters.md)）**：全仓当前依赖具备 100% 宽松许可证兼容性，**首选推荐采用 `Apache-2.0` 开源**（兼顾政企/集成商生态友好与明确专利授权保护；次选文件级弱传染 `MPL-2.0`）。在项目所有者最终拍板具体许可证名称前，严格遵守合规铁律，不擅自添加根 `LICENSE` 文件；完整第三方依赖与字体清单见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+1. **Apache-2.0 正式开源许可证与合规边界（详见 [`LICENSE`](./LICENSE) 与 [`ADR-004`](./docs/decisions/ADR-004-open-source-license-and-dwg-converters.md)）**：经项目所有者确认，本仓库采用 **`Apache-2.0`** 宽松开源许可证发布（兼顾政企/集成商生态友好与明确专利授权保护），全仓运行时依赖具备 100% 许可证兼容性；完整第三方依赖与字体清单见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
 2. **DWG 合规隔离与 GitHub 免费外挂转换器方案（详见 [`scripts/converters/README.md`](./scripts/converters/README.md)）**：
    - `MLightCAD` 核心渲染与 DXF 解析包为 **MIT**，已直接集成；原生内置纯 Go 洁净室 **矢量工程 PDF → 派生 DXF 预处理器**。
    - 开源 `LibreDWG` 前端 WASM 包（`@mlightcad/libredwg-*`）为 **GPL-3.0 强传染许可**，默认构建**绝不打包或静态/动态链接任何 GPL 代码**。
