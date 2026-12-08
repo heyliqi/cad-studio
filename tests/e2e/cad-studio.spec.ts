@@ -179,4 +179,92 @@ test.describe('CAD Studio Real Full-Stack & Offline Engine Acceptance', () => {
     expect(externalUrls).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test('verifies vector PDF drawing WebGL rendering, M06 curved curtain wall + gable roof boolean clipping + masterplan roads, and M08 5-gate quality control', async ({
+    page,
+    request,
+  }) => {
+    const pageErrors: string[] = [];
+    const externalUrls: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('request', (req) => {
+      const url = req.url();
+      if (
+        !url.startsWith('http://127.0.0.1:18190') &&
+        !url.startsWith('blob:') &&
+        !url.startsWith('data:')
+      ) {
+        externalUrls.push(url);
+      }
+    });
+
+    // 1. Verify Converter Profiles & Health Capabilities API
+    const healthJson = await (await request.get('/api/v1/health')).json();
+    expect(healthJson.pdfVectorParserReady).toBe(true);
+    const profilesJson = await (await request.get('/api/v1/converters/profiles')).json();
+    expect(profilesJson.profiles.length).toBeGreaterThanOrEqual(4);
+
+    // 2. Upload real Vector Engineering PDF (masterplan_site_v1.pdf) and render in MLightCAD WebGL
+    await page.goto('/');
+    await expect(page.getByTestId('cad-viewport-stage')).toContainText('真实引擎已渲染');
+    await page.getByTestId('btn-open-upload').click();
+    await page
+      .getByTestId('modal-file-input')
+      .setInputFiles(path.join(fixturesDir, 'masterplan_site_v1.pdf'));
+    await page.getByTestId('modal-upload-submit').click();
+
+    await expect(page.getByTestId('cad-viewport-stage')).toContainText('矢量 PDF 1:100');
+    await page.getByTestId('cad-tab-texts').click();
+    await expect(page.locator('.data-table tbody')).toContainText('科研综合楼');
+    await expect(page.locator('.data-table tbody')).toContainText('南向弧形幕墙');
+
+    // 3. M06 Parametric Modeling: Curved Curtain Wall + Gable Roof Boolean Clipping + Masterplan Roads & Plots
+    await page.getByTestId('tab-build').click();
+    await expect(page.getByTestId('parametric-viewport-stage')).toContainText('实时二进制 GLB');
+
+    await page.getByTestId('input-curtain-bulge').fill('0.28');
+    await page.getByTestId('select-roof-type').selectOption('gable');
+    const siteChk = page.getByTestId('chk-parametric-site');
+    if (!(await siteChk.isChecked())) {
+      await siteChk.check();
+    }
+    await page.getByTestId('btn-rebuild-parametric').click();
+    await expect(page.getByTestId('parametric-quality-badge')).toContainText('分');
+
+    await page.getByTestId('parametric-tab-site').click();
+    await expect(page.locator('.data-table tbody')).toContainText('车行道路');
+    await page.getByTestId('parametric-tab-quality').click();
+    await expect(page.locator('.data-table tbody')).toContainText('三维网格拓扑与顶点数值检验通过');
+
+    await page.getByTestId('btn-export-parametric-glb').click();
+    await expect(page.locator('.toast-banner')).toContainText('_parametric.glb');
+
+    // 4. M08 AI Gateway Strategy & 5-Gate Quality-Controlled 3D Modeling Confirmation
+    await page.getByTestId('tab-aiwork').click();
+    await page.getByTestId('m08-nav-gateway').click();
+    await expect(page.getByTestId('select-ai-mode')).toBeVisible();
+    await expect(page.getByTestId('select-ai-scope')).toBeVisible();
+
+    await page.locator('.pane-left .tree-row').first().click();
+    await page
+      .getByTestId('input-ai-prompt')
+      .fill('建一个 5 层双坡 24 度斜屋顶、带弧形玻璃幕墙和总图道路的参数化 GLB 模型');
+    await page.getByTestId('btn-send-ai-prompt').click();
+    await expect(page.getByTestId('btn-confirm-ai-tool')).toBeVisible();
+    await expect(page.locator('.modal-box')).toContainText('Gate 4');
+    await page.getByTestId('btn-confirm-ai-tool').click();
+    await expect(page.locator('.page-main')).toContainText('已通过三维几何质量门禁并归档二进制 GLB');
+
+    // 5. M01 Extensions & Open-Source License / GitHub Free Converter Catalog
+    await page.getByTestId('tab-manage').click();
+    await page.getByTestId('m01-nav-extensions').click();
+    await expect(page.locator('.page-main')).toContainText('Apache-2.0（首选推荐）');
+    await expect(page.locator('.page-main')).toContainText('ACadSharp');
+
+    expect(externalUrls).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

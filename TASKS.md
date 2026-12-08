@@ -31,8 +31,13 @@
 - [x] **T5.1** M07 格式转换工作台：基于离线无头引擎提供三维模型多格式转换（`IFC / STEP / IGES / OBJ / STL / GLB → GLB / STL / OBJ / PLY`）、工程批量转 GLB 及二维 DXF 结构化数据导出 — `正式可用`
 - [x] **T5.2** M08 AI 与开放工具工作台：严格执行 AI 规划与确定性程序计算分离，支持写入/导出前强制参数预览与人工确认、确定性 Skill 流水线、后端 `/api/v1/mcp/tools` & `/api/v1/mcp/call` 接口及 SQLite 持久化执行审计 — `正式可用`
 
-## 后续迭代待办（Backlog — 需项目所有者决策或深化）
+## 第六阶段：开源合规选型、复杂几何/矢量 PDF 深化与五重质量门禁 AI 网关（Phase 6）
 
-- [ ] **B1.1** 待项目所有者确认产品最终开源/商业许可证策略，并选定配套原生 DWG 授权方案（如外部进程隔离 ODA File Converter 或 MLightCAD 商业 DWG 组件）
-- [ ] **B1.2** 支持复杂布尔开洞 CSG 三维立面细化、斜屋顶/弧形墙体参数化建模与 PDF 图纸矢量解析接入
-- [ ] **B1.3** 支持可选外部私有化大模型（OpenAI 兼容 API）接入 M08 意图路由层（保持确定性计算工具与人工确认门禁不变）
+- [x] **T6.1** 完成开源许可证对比评估（首选推荐 `Apache-2.0`，确认前严格不擅自写入根 `LICENSE`）与 GitHub 免费外挂 DWG 转换器方案核查（`DomCR/ACadSharp` MIT、`monozukuri-ai/ezdwg` MIT、`LibreDWG` CLI、`libdxfrw` CLI），增强 `DwgBridge` 支持 `{input_dir}`/`{output_dir}` 沙箱隔离与按需触发 — `正式可用`
+- [x] **T6.2** 纯 Go 洁净室实现 PDF 矢量工程图纸预处理器（`pdf_vector.go`：支持 `/FlateDecode`、`/ObjStm`、`/OCG` CAD 图层还原、三次贝塞尔曲线、UTF-16BE 中文标注、`1:N` 比例尺在线重标定，诚实拦截扫描位图与加密 PDF）并打通 M02/M04/M06/M07 — `正式可用`
+- [x] **T6.3** 深化 M06 复杂参数化几何与三维生成质量质检：支持 DXF Bulge 弧形墙体与弧形龙骨玻璃幕墙、三维 Sutherland-Hodgman 半空间布尔裁剪斜屋顶（双坡/四坡/单坡山墙精确求交）、总平面车行道路与路缘石/地块绿地建模，以及五维确定性三维质量评分（`evaluateParametricModelQuality`）与一键几何修复（`autoRepairParametricConfig`） — `正式可用`
+- [x] **T6.4** 实现 M08 内网私有化 + 外网公有云双模 OpenAI 兼容大模型网关与五重确定性质量门禁（服务端密钥脱敏、内网出境锁与 SSRF 防护、连通性契约实测、图纸真实 Schema 摘要锚定、图层幻觉对齐、毫米/米量纲自动纠偏、三维闭合零 NaN 质检、沙箱无副作用试算预览与 `hybrid_auto` 异常自动降级） — `正式可用`
+
+## 后续迭代待办（Backlog — 需项目所有者最终确认）
+
+- [ ] **B1.1** 待项目所有者在推荐方案中拍板具体许可证名称（推荐 `Apache-2.0`）后，写入根目录 `LICENSE` 文件并发布首个开源 Tag

@@ -64,6 +64,34 @@ const isUnconvertedDwg = computed(
   () => store.active2DEntry?.version.parseStatus === 'requires_converter'
 );
 
+const isUnsupportedPdf = computed(
+  () => store.active2DEntry?.version.parseStatus === 'raster_pdf_unsupported'
+);
+
+const isViewportBlocked = computed(() => isUnconvertedDwg.value || isUnsupportedPdf.value);
+
+const activePdfInfo = computed(() =>
+  store.active2DEntry?.version.format === 'PDF' ? store.active2DEntry.version.pdfInfo ?? null : null
+);
+
+async function handleRecalibrateActivePdf(nextScale: number) {
+  const vid = store.active2DEntry?.version.id;
+  if (!vid) return;
+  const updated = await store.recalibratePdfScale(vid, nextScale);
+  if (updated) {
+    await loadActive2DDrawing();
+  }
+}
+
+async function handleConvertActiveDwg() {
+  const vid = store.active2DEntry?.version.id;
+  if (!vid) return;
+  const updated = await store.triggerDwgOnDemandConvert(vid);
+  if (updated) {
+    await loadActive2DDrawing();
+  }
+}
+
 const unitScaleFactor = computed(() => {
   const drwScaleToM = store.activeDrawing?.coordinateSystem.unitToMeterScale ?? 0.001;
   return store.displayUnit === 'm' ? drwScaleToM : drwScaleToM * 1000;
@@ -207,7 +235,10 @@ async function loadActive2DDrawing() {
   if (!entry || !engineHostRef.value) return;
 
   loadError.value = '';
-  if (entry.version.parseStatus === 'requires_converter') {
+  if (
+    entry.version.parseStatus === 'requires_converter' ||
+    entry.version.parseStatus === 'raster_pdf_unsupported'
+  ) {
     return;
   }
 
@@ -229,13 +260,14 @@ async function loadActive2DDrawing() {
     }
 
     const buffer = await studioApi.fetchVersionBuffer(entry.version.id, true);
+    const fmtUpper = entry.version.format.toUpperCase();
     const snapshot = await controller.loadDxfBuffer(
       entry.version.fileName,
       buffer,
       {
         resourceId: entry.resource.id,
         resourceVersionId: entry.version.id,
-        fileType: entry.version.format === 'DWG' ? 'DWG' : 'DXF',
+        fileType: fmtUpper === 'PDF' ? 'PDF' : fmtUpper === 'DWG' ? 'DWG' : 'DXF',
       },
       store.theme
     );
@@ -741,7 +773,15 @@ onBeforeUnmount(() => {
                 {{ store.active2DEntry.version.dwgHeader?.complianceNote }}
               </div>
             </div>
-            <div style="margin-top: 16px; display: flex; gap: 10px">
+            <div style="margin-top: 16px; display: flex; flex-wrap: wrap; gap: 10px">
+              <button
+                v-if="store.health?.dwgConverterConfigured"
+                type="button"
+                class="btn primary"
+                @click="handleConvertActiveDwg"
+              >
+                调用已配置外挂转换器生成派生 DXF
+              </button>
               <button
                 v-if="store.drawingResources.find((r) => r.format === 'DXF')"
                 type="button"
@@ -755,18 +795,39 @@ onBeforeUnmount(() => {
                 class="btn"
                 @click="store.uploadTargetResourceId = ''; store.uploadModalOpen = true"
               >
-                上传配套 DXF 图纸
+                上传配套 DXF / 矢量 PDF 图纸
               </button>
             </div>
           </div>
         </div>
 
+        <!-- Honest Raster / Encrypted PDF Guard Card (Never Fakes Vector Coordinates) -->
+        <div
+          v-else-if="isUnsupportedPdf && store.active2DEntry"
+          style="position: absolute; inset: 0; z-index: 10; background: #152332; color: #dbe7f3; display: grid; place-items: center; padding: 28px"
+        >
+          <div style="max-width: 620px; background: #1e3146; border: 1px solid #3c5670; border-radius: 6px; padding: 22px">
+            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px">
+              <span class="filemark dwg" style="font-size: 11px; padding: 4px 8px">PDF 预处理真实性拦截</span>
+              <b style="font-size: 16px">{{ store.active2DEntry.version.fileName }}</b>
+            </div>
+            <div style="font-size: 12.5px; line-height: 1.75; color: #bfd2e5">
+              <div>• PDF 版本：<b>PDF {{ store.active2DEntry.version.pdfInfo?.pdfVersion ?? '1.x' }}</b> (共 {{ store.active2DEntry.version.pdfInfo?.pageCount ?? 0 }} 页)</div>
+              <div>• 矢量几何路径：<b>{{ store.active2DEntry.version.pdfInfo?.vectorPathCount ?? 0 }} 条</b> · 嵌入位图：<b>{{ store.active2DEntry.version.pdfInfo?.imageCount ?? 0 }} 幅</b></div>
+              <div>• 只读不可变 SHA-256：<code>{{ store.active2DEntry.version.sha256 }}</code></div>
+              <div style="margin-top: 10px; padding: 10px 12px; background: #162637; border: 1px solid #334b63; border-radius: 4px">
+                {{ store.active2DEntry.version.pdfInfo?.note || '该 PDF 无可提取矢量几何流（扫描件或加密保护），系统严格拒绝伪造矢量 CAD 坐标。' }}
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- MLightCAD WebGL Host -->
-        <div v-show="!isUnconvertedDwg" ref="engineHostRef" class="engine-host" data-testid="cad-engine-host"></div>
+        <div v-show="!isViewportBlocked" ref="engineHostRef" class="engine-host" data-testid="cad-engine-host"></div>
 
         <!-- Synchronized SVG Overlay for Snapped Measurements, Derived Patch Lines & Selection Highlight -->
         <svg
-          v-if="!isUnconvertedDwg"
+          v-if="!isViewportBlocked"
           ref="overlaySvgRef"
           class="svg-overlay"
           :class="{ interactive: isOverlayInteractive }"
@@ -872,7 +933,7 @@ onBeforeUnmount(() => {
         </svg>
 
         <!-- Top-Left Viewport Tool HUD -->
-        <div v-if="!isUnconvertedDwg" class="viewport-hud-top">
+        <div v-if="!isViewportBlocked" class="viewport-hud-top">
           <button type="button" :class="{ active: activeTool === 'select' }" @click="setTool('select')">拾取</button>
           <button type="button" :class="{ active: activeTool === 'pan' }" @click="setTool('pan')">平移</button>
           <button type="button" :class="{ active: activeTool === 'measure_distance' }" @click="setTool('measure_distance')">测距</button>
@@ -899,7 +960,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Right Floating Zoom Controls -->
-        <div v-if="!isUnconvertedDwg" class="viewport-tools-right">
+        <div v-if="!isViewportBlocked" class="viewport-tools-right">
           <button type="button" title="放大" @click="controller?.zoomByFactor(1.25)"><SvgIcon name="zoom" /></button>
           <button type="button" title="缩小" @click="controller?.zoomByFactor(0.8)">－</button>
           <button type="button" title="全图范围" @click="controller?.zoomToFit()"><SvgIcon name="fit" /></button>
@@ -916,7 +977,19 @@ onBeforeUnmount(() => {
           <span v-if="loadingDrawing">正在通过 MLightCAD 解析并构建 WebGL 图元...</span>
           <span v-else-if="loadError" style="color: #fca5a5">{{ loadError }}</span>
           <span v-else-if="store.activeDrawing">
-            真实引擎已渲染 · {{ store.activeDrawing.layerCount }} 图层 · {{ store.activeDrawing.entityCount }} 图元 · {{ store.activeDrawing.parseDurationMs }}ms
+            真实引擎已渲染<template v-if="activePdfInfo"> (矢量 PDF 1:{{ activePdfInfo.drawingScale }})</template> · {{ store.activeDrawing.layerCount }} 图层 · {{ store.activeDrawing.entityCount }} 图元 · {{ store.activeDrawing.parseDurationMs }}ms
+            <template v-if="activePdfInfo">
+              · 标定比例:
+              <button
+                v-for="sc in [50, 100, 200, 500]"
+                :key="sc"
+                type="button"
+                style="margin-left: 3px; padding: 1px 5px; font-size: 10.5px; border-radius: 3px; border: 1px solid #486581; background: #1e3348; color: #dbe7f3; cursor: pointer"
+                @click="handleRecalibrateActivePdf(sc)"
+              >
+                1:{{ sc }}
+              </button>
+            </template>
           </span>
         </div>
       </div>

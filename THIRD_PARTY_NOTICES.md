@@ -82,3 +82,16 @@
 | `@mlightcad/libredwg-converter` | GPL-3.0 | **默认不安装、不打包** | 同上 |
 | `@mlightcad/dxf-json` | GPL-3.0 | **不使用** | 已使用 `@mlightcad/data-model` 内置 MIT DXF 解析器替代 |
 | `@mlightcad/dwg-converter` | 商业专有 ($3,000) | **未采购不接入** | 保留 `AcDbDatabaseConverterManager` 标准扩展接口备选 |
+
+---
+
+## 五、可选进程隔离外挂免费 DWG 转换器核查清单（不打包进本仓库）
+
+部署方可通过 `CAD_DWG_CONVERTER_CMD` 独立挂载以下任一 GitHub 开源/免费外部 CLI（详见 `docs/decisions/ADR-004-open-source-license-and-dwg-converters.md` 与 `scripts/converters/README.md`）：
+
+| 外部项目 | GitHub 地址 | 许可证 | 与主项目（若选 Apache-2.0 / MIT）合规衔接方式 |
+|---|---|---|---|
+| `DomCR/ACadSharp` | `https://github.com/DomCR/ACadSharp` | **MIT** | 宽松开源，零传染风险；可自编译单文件 CLI 通过 `acadsharp-dwg2dxf {input} {output}` 调用 |
+| `monozukuri-ai/ezdwg` + `mozman/ezdxf` | `https://github.com/monozukuri-ai/ezdwg` | **MIT** | 宽松开源，零传染风险；用户自行 `pip install ezdwg ezdxf` 后由 `scripts/converters/ezdwg_to_dxf.py` 调用 |
+| `LibreDWG/libredwg` (`dwg2dxf`) | `https://github.com/LibreDWG/libredwg` | **GPL-3.0-or-later** | 本仓库**不打包、不分发**其源码或二进制；由终端用户在宿主机或独立转换容器自备，通过 OS 标准文件输入输出调用 |
+| `LibreCAD/libdxfrw` (`dwg2dxf`) | `https://github.com/LibreCAD/libdxfrw` | **GPL-2.0-or-later** | 同上，独立操作系统子进程文件管道调用（与 FreeCAD 外挂模式一致） |

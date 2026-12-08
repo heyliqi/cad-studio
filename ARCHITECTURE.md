@@ -41,9 +41,11 @@ flowchart TD
 
     subgraph Server["Docker 单容器 / Compose 后端服务 (apps/api - Go)"]
         API["REST API & MCP 工具端点 (/api/v1/*)"]
+        AI_GW["内/外网双模 OpenAI 兼容网关\n图纸 Schema 锚定 + 五重质量门禁"]
+        PDF_PRE["纯 Go 洁净室矢量 PDF 预处理器\n(/OCG 图层还原 + 1:N 比例重标定)"]
         STATIC["内置前端静态资源与离线 WASM / SHX 字体托管"]
         SVC["工程 / 不可变资源版本 / 派生成果 / 任务 / 备份恢复 / 审计服务"]
-        DWG_BRIDGE["可选进程隔离 DWG 转换桥 (CAD_DWG_CONVERTER_CMD)"]
+        DWG_BRIDGE["可选进程隔离 DWG 转换沙箱桥 (CAD_DWG_CONVERTER_CMD)"]
         DB[("SQLite 持久化数据库\n(纯 Go modernc.org/sqlite)")]
         VOL[("本地持久化数据卷 /data\nblobs/ (只读源文件) | artifacts/ | backups/")]
     end
@@ -51,6 +53,8 @@ flowchart TD
     UI <-->|"HTTP / JSON / 二进制流"| API
     CAD & MOD <-->|"本地同源加载"| STATIC
     API --> SVC
+    API --> AI_GW
+    SVC --> PDF_PRE
     SVC --> DB
     SVC --> VOL
     SVC -.->|"按需调用外部 CLI"| DWG_BRIDGE
@@ -108,6 +112,11 @@ cad-studio/
   - 原生支持 `GLB / GLTF / OBJ / STL / PLY / FBX / BIM / OFF` 导入，以及基于 `OV.Exporter` 的真实三维格式互转输出（如 `STEP / IFC / OBJ → GLB / STL / OBJ / PLY`）；
   - 利用 `THREE.WebGLRenderer.clippingPlanes` 实现 GPU 级实时任意轴向（X/Y/Z）三维剖切，利用射线拾取（Raycasting）实现表面两点三维真实距离与法向夹角测量，利用节点局部偏移实现真实装配/楼层爆炸视图。
 
-### 4.4 部署、可观测性与政企内网适配
+### 4.4 矢量工程 PDF 洁净室预处理与内/外网大模型五重质量门禁
+- **纯 Go 矢量 PDF 预处理器（`apps/api/internal/converter/pdf_vector.go`）**：零第三方依赖解析 ISO 32000-1 矢量 PDF（`/FlateDecode`、PNG Predictor、`/ObjStm`、`/OCG` CAD 图层名还原、仿射变换矩阵栈 `cm`、三次贝塞尔曲线与 UTF-16BE 中文标注）输出标准 `AC1015` 派生 DXF，支持 `1:N` 比例尺在线重标定，并诚实拦截扫描位图与加密 PDF。
+- **M06 复杂参数化几何与五维三维质量评分（`packages/geometry`）**：洁净室实现 DXF Bulge 圆弧幕墙（玻璃面板 + 竖挺 Mullion + 横梁 Transom）、3D Sutherland-Hodgman 半空间布尔裁剪斜屋顶（`gable` / `hip` / `shed`）、带尖角斜接限制的总平面车行道路与地块挤压，以及 `evaluateParametricModelQuality`（`0-100 分` / `A/B/C/BLOCKED`）与 `autoRepairParametricConfig`。
+- **双模 OpenAI 兼容网关与五重确定性门禁（`apps/api/internal/ai/router.go`）**：支持 `intranet`（内网锁死 + 云元数据与 HTTP 重定向 SSRF 硬件级拦截）与 `external`（服务端代理 DeepSeek / 通义千问 / OpenAI，API Key 落库与全量 ZIP/JSON 备份全链路脱敏）；请求前自动注入当前图纸真实图层/图块 Schema 摘要，响应后依次执行工具白名单校验、虚构图层语义对齐、毫米/米物理量纲自动纠偏、三维几何零 NaN 质检与沙箱试算人工确认，`hybrid_auto` 模式下外部异常零中断回退本地确定性规划器。
+
+### 4.5 部署、可观测性与政企内网适配
 - **纯 Go SQLite（`modernc.org/sqlite`）**：零 CGO 依赖，原生支持 `linux/amd64` 与 `linux/arm64`（国产 ARM 服务器、群晖/威联通/绿联 ARM64/x86 NAS、Mac Apple Silicon Docker）交叉编译。
 - **单端口统一交付**：Go 服务同时提供 `/api/v1/*` 接口与前端构建产物静态托管（支持 SPA 路由与 `.wasm` 正确 MIME 类型），默认监听 `8080`，`compose.yaml` 通过环境变量 `CAD_STUDIO_PORT`（默认 `18080`）映射宿主机端口，挂载持久化卷 `./data:/data`，内置 `/api/v1/health` 健康检查及全工程 ZIP/JSON 归档备份与恢复能力。

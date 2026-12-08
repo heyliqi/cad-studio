@@ -26,13 +26,17 @@ const quickFileInput = ref<HTMLInputElement | null>(null);
 const uploadFileObj = ref<File | null>(null);
 const uploadDisplayName = ref('');
 const uploadVersionLabel = ref('');
+const uploadPdfScale = ref<number>(100);
 const commandQuery = ref('');
+
+const isPickedPdf = computed(() => Boolean(uploadFileObj.value && /\.pdf$/i.test(uploadFileObj.value.name)));
 
 function openQuickUpload(targetResourceId = '') {
   store.uploadTargetResourceId = targetResourceId;
   uploadFileObj.value = null;
   uploadDisplayName.value = '';
   uploadVersionLabel.value = '';
+  uploadPdfScale.value = 100;
   store.uploadModalOpen = true;
 }
 
@@ -54,6 +58,7 @@ async function submitUploadModal() {
     resourceId: store.uploadTargetResourceId || undefined,
     name: uploadDisplayName.value.trim() || undefined,
     versionLabel: uploadVersionLabel.value.trim() || undefined,
+    pdfScale: isPickedPdf.value ? uploadPdfScale.value : undefined,
     autoOpen: true,
   });
   if (ok) {
@@ -201,7 +206,7 @@ defineExpose({
         ref="quickFileInput"
         type="file"
         style="display: none"
-        accept=".dxf,.dwg,.ifc,.stp,.step,.igs,.iges,.glb,.gltf,.obj,.stl,.ply"
+        accept=".dxf,.dwg,.pdf,.ifc,.stp,.step,.igs,.iges,.glb,.gltf,.obj,.stl,.ply"
         @change="onDirectQuickFile"
       />
       <button
@@ -541,7 +546,7 @@ defineExpose({
       <div class="modal-body">
         <div class="info-callout" style="margin-bottom: 12px">
           <b>原始文件不可变原则：</b>上传文件自动计算 SHA-256 并以只读权限落盘持久化。支持二维图纸
-          <code>.dxf</code>、<code>.dwg</code> 及三维模型
+          <code>.dxf</code>、<code>.dwg</code>、矢量工程图 <code>.pdf</code> 及三维模型
           <code>.ifc</code>、<code>.stp/.step</code>、<code>.igs/.iges</code>、<code>.glb/.gltf</code>、<code>.obj</code>、<code>.stl</code>、<code>.ply</code>。
         </div>
 
@@ -562,9 +567,22 @@ defineExpose({
             type="file"
             class="input-sm"
             style="height: 34px; padding-top: 5px"
-            accept=".dxf,.dwg,.ifc,.stp,.step,.igs,.iges,.glb,.gltf,.obj,.stl,.ply"
+            accept=".dxf,.dwg,.pdf,.ifc,.stp,.step,.igs,.iges,.glb,.gltf,.obj,.stl,.ply"
             @change="onModalFilePicked"
           />
+        </div>
+
+        <div v-if="isPickedPdf" style="margin-bottom: 10px">
+          <label style="display: block; font-size: 12px; color: #5b6f85; margin-bottom: 4px">
+            PDF 矢量工程图预处理比例尺 (1 : N，入库后也可随时无损重标定)
+          </label>
+          <select v-model.number="uploadPdfScale" class="input-sm" style="height: 32px">
+            <option :value="1">1 : 1 (按图面物理毫米提取)</option>
+            <option :value="50">1 : 50 (大样 / 室内详图)</option>
+            <option :value="100">1 : 100 (标准建筑平面 / 机电图，默认)</option>
+            <option :value="200">1 : 200 (大型厂房 / 园区平面)</option>
+            <option :value="500">1 : 500 (总平面道路地块图)</option>
+          </select>
         </div>
 
         <div style="display: grid; grid-template-columns: 1fr 140px; gap: 10px">

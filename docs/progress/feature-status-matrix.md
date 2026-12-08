@@ -30,7 +30,8 @@
 | 子功能模块 | 当前状态等级 | 真实实现与测试验证说明 |
 | --- | --- | --- |
 | DXF 真实解析与浏览器 WebGL 渲染 | `正式可用` (`production_ready`) | 基于 MLightCAD MIT 引擎 + 本地开源中英文字体 (`DejaVuSans` + `DroidSansFallbackFull`) + 本地 MTEXT Worker 离线渲染 |
-| DWG 二进制版本头识别与合规桥接 | `真实功能实现` (`implemented`) | 洁净室识别 `AC1009`–`AC1032` 版本头并不可变入库；进程隔离 `CAD_DWG_CONVERTER_CMD` 桥接器已实现（默认未打包 GPL-3.0 LibreDWG WASM，待项目所有者确认商业/外部转换策略） |
+| PDF 矢量工程图纸预处理、图层还原与比例标定 | `正式可用` (`production_ready`) | 纯 Go 洁净室解析原生矢量 PDF (`/FlateDecode`、`/ObjStm`、`/OCG` CAD 图层、贝塞尔曲线与 UTF-16BE 中文文本) 生成派生 DXF 渲染并支持 `1:N` 比例在线重标定；自动识别并诚实拦截扫描位图/加密 PDF |
+| DWG 二进制版本头识别与 GitHub 免费外挂桥接 | `正式可用` (`production_ready`) | 洁净室识别 `AC1009`–`AC1032` 版本头；`DwgBridge` 支持单文件与 `{input_dir}`/`{output_dir}` 目录沙箱隔离，配套 `ACadSharp` (MIT)、`ezdwg` (MIT)、`LibreDWG` CLI、`libdxfrw` CLI 等免费外挂预设 |
 | 真实图层列表、搜索、显隐与隔离 | `正式可用` (`production_ready`) | 从 `AcDbLayerTable` 提取真实颜色、线型与图元计数，驱动 WebGL 实时显隐与隔离 |
 | 图元拾取、双向高亮与属性检视 | `正式可用` (`production_ready`) | 画布点击与底部数据表双向联动定位，展示句柄、包围盒、长度、面积与原始图层 |
 | 图块定义浏览、实例定位与 ATTRIB 提取 | `正式可用` (`production_ready`) | 遍历 `AcDbBlockTable` 与 `attributeIterator()` 提取真实图块定义及实例属性键值对 |
@@ -86,8 +87,11 @@
 
 | 子功能模块 | 当前状态等级 | 真实实现与测试验证说明 |
 | --- | --- | --- |
-| CAD 墙体提取与派生补线联动 | `测试通过` (`tested`) | 从真实 DXF 墙体图层多段线/线段及 M02 `CAD_CORRECTION` 补线提取建筑外墙与内隔墙（支持非矩形多段墙） |
-| 多楼层层高、墙厚、板厚、门窗与立面屋顶生成 | `测试通过` (`tested`) | 洁净室参数化网格构建器（零 GPL 代码），支持增减标准层、幕墙/带形窗/混凝土立面、女儿墙、底座与雨棚 |
+| CAD / 矢量 PDF 墙体提取与派生补线联动 | `正式可用` (`production_ready`) | 从真实 DXF 与矢量 PDF 提取建筑外墙、内隔墙、弧形幕墙、总图道路与地块轮廓，联动 M02 `CAD_CORRECTION` 补线 |
+| 弧形玻璃幕墙与多楼层构件生成 | `正式可用` (`production_ready`) | 基于精确 DXF Bulge 圆弧采样生成弧形玻璃面板、竖向铝型材龙骨挺 (`Mullion`) 与横向横梁 (`Transom`) |
+| 斜屋顶三维半空间布尔裁剪山墙 (`gable`/`hip`/`shed`) | `正式可用` (`production_ready`) | 洁净室实现 3D Sutherland-Hodgman 半空间布尔裁剪算法 (`clipPolygonByPlane3D`)，精确裁剪双坡/四坡/单坡屋面下方山墙并生成带挑檐坡屋面 |
+| 总平面车行道路、路缘石与地块/绿地建模 | `正式可用` (`production_ready`) | 带尖角斜接限制的中心线偏移放样算法 (`buildPolylineRibbonPolygon2D`) 生成车行道、双侧路缘石及地块/广场/绿地多边形挤压网格 |
+| 五维确定性三维质量评分与一键自动几何修复 | `正式可用` (`production_ready`) | `evaluateParametricModelQuality` 实测校验米制量纲、外墙闭合率、门窗碰撞、零 NaN 顶点与三角面完整性（`0-100分`），支持 `autoRepairParametricConfig` 一键修复 |
 | 设备图块自动三维空间布置 | `测试通过` (`tested`) | 将二维提取的安防/消防图块按局部米制坐标自动布置至对应楼层安装标高 |
 | 实时 WebGL 预览、二进制 GLB 导出与一键转 M03 | `正式可用` (`production_ready`) | 通过 Three.js `GLTFExporter` 输出标准二进制 `glTF 2.0 (.glb)`（经魔数 `0x46546C67` 校验），支持一键入库并在 M03 打开 |
 
@@ -107,7 +111,8 @@
 
 | 子功能模块 | 当前状态等级 | 真实实现与测试验证说明 |
 | --- | --- | --- |
-| 确定性工程意图规划器（禁止捏造数据） | `测试通过` (`tested`) | 自然语言指令映射为确定性引擎工具调用，返回带图元句柄证据的真实统计/对比结果 |
-| 写/导出操作强制参数预览与人工确认 | `正式可用` (`production_ready`) | 所有写入派生台账或生成文件操作均强制弹出 JSON 参数预览对话框，人工确认后方可执行 |
+| 内网私有化 + 外网公有云双模 OpenAI 兼容网关 | `正式可用` (`production_ready`) | 支持 Ollama / vLLM 内网及 DeepSeek / 通义千问 / OpenAI 外网兼容接口，服务端 API Key 脱敏存储、内网出境锁、SSRF 拦截与连通性契约实测 |
+| 图纸真实 Schema 摘要锚定与五重生成质量门禁 | `正式可用` (`production_ready`) | 自动注入图纸真实图层/图块摘要；执行 Schema 白名单、虚构图层自动对齐、毫米/米量纲自动纠偏、三维几何零 NaN 质检与 `hybrid_auto` 异常自动降级 |
+| 沙箱无副作用试算预览与强制人工执行确认 | `正式可用` (`production_ready`) | 所有写派生台账或导出 GLB 操作前先执行沙箱试算与三维质检评分，弹出五重质量门禁报告对话框，人工确认后方可执行 |
 | MCP HTTP+JSON 只读确定性工具服务 | `正式可用` (`production_ready`) | 后端真实提供 `GET /api/v1/mcp/tools` 与 `POST /api/v1/mcp/call`，拒绝通过无人值守接口绕过写确认 |
-| 确定性 Skill 自动化审查流水线与 SQLite 审计 | `测试通过` (`tested`) | 一键串联单位校验、设备提取与闭合空间审查，全流程写入 SQLite `audits` 表 |
+| 确定性 Skill 自动化审查流水线与 SQLite 审计 | `正式可用` (`production_ready`) | 一键串联单位校验、设备提取、闭合空间审查与三维生成质量预检，全流程写入 SQLite `audit_records` 表 |

@@ -13,8 +13,15 @@ services:
       CAD_STUDIO_WEB_DIR: "/app/web"
       CAD_STUDIO_FIXTURES_DIR: "/app/fixtures"
       # Optional process-isolated external DWG -> DXF CLI converter template, e.g.:
-      # "ODAFileConverter {input_dir} {output_dir} ACAD2018 DXF 0 1 {input_name}"
+      # - MIT ACadSharp CLI: "acadsharp-dwg2dxf {input} {output}"
+      # - LibreDWG CLI (host/sidecar): "dwg2dxf -y --as r2018 -o {output} {input}"
+      # - ODA File Converter: "ODAFileConverter {input_dir} {output_dir} ACAD2018 DXF 0 1 {input_name}"
       CAD_DWG_CONVERTER_CMD: "${CAD_DWG_CONVERTER_CMD:-}"
+      # Optional Intranet / External OpenAI-Compatible AI Router defaults (can also be configured in M08 UI)
+      CAD_AI_MODE: "${CAD_AI_MODE:-hybrid_auto}"
+      CAD_AI_BASE_URL: "${CAD_AI_BASE_URL:-}"
+      CAD_AI_MODEL: "${CAD_AI_MODEL:-qwen2.5-coder:14b}"
+      CAD_AI_API_KEY: "${CAD_AI_API_KEY:-}"
     volumes:
       - ./data:/data
     healthcheck:

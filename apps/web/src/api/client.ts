@@ -3,10 +3,15 @@
  */
 
 import type {
+  AiConnectionProbeResult,
+  AiDrawingContextDigest,
+  AiPlanResponse,
+  AiRouterConfig,
   Artifact,
   ArtifactKind,
   AuditRecord,
   BusinessObject,
+  DwgConverterProfile,
   ExtractionCategory,
   ExtractionTemplate,
   ProcessingJob,
@@ -83,13 +88,14 @@ export const studioApi = {
   uploadResource(
     projectId: string,
     file: File,
-    opts?: { resourceId?: string; name?: string; versionLabel?: string }
+    opts?: { resourceId?: string; name?: string; versionLabel?: string; pdfScale?: number }
   ): Promise<{ resource: Resource; version: ResourceVersion }> {
     const form = new FormData();
     form.append('file', file);
     if (opts?.resourceId) form.append('resourceId', opts.resourceId);
     if (opts?.name) form.append('name', opts.name);
     if (opts?.versionLabel) form.append('versionLabel', opts.versionLabel);
+    if (opts?.pdfScale && opts.pdfScale > 0) form.append('pdfScale', String(opts.pdfScale));
     return requestJson<{ resource: Resource; version: ResourceVersion }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/resources/upload`,
       {
@@ -260,6 +266,61 @@ export const studioApi = {
     return requestJson<{ ok: boolean; summary: string; result: unknown }>('/api/v1/mcp/call', {
       method: 'POST',
       body: JSON.stringify({ projectId, tool, arguments: args }),
+    });
+  },
+
+  listConverterProfiles(): Promise<{
+    configured: boolean;
+    binaryFound: boolean;
+    profiles: DwgConverterProfile[];
+  }> {
+    return requestJson<{ configured: boolean; binaryFound: boolean; profiles: DwgConverterProfile[] }>(
+      '/api/v1/converters/profiles'
+    );
+  },
+
+  convertDwgVersion(versionId: string): Promise<ResourceVersion> {
+    return requestJson<ResourceVersion>(`/api/v1/versions/${encodeURIComponent(versionId)}/convert-dwg`, {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+
+  reprocessPdfVersion(versionId: string, drawingScale: number): Promise<ResourceVersion> {
+    return requestJson<ResourceVersion>(`/api/v1/versions/${encodeURIComponent(versionId)}/pdf-preprocess`, {
+      method: 'POST',
+      body: JSON.stringify({ drawingScale }),
+    });
+  },
+
+  getAiConfig(): Promise<AiRouterConfig> {
+    return requestJson<AiRouterConfig>('/api/v1/ai/config');
+  },
+
+  updateAiConfig(
+    payload: Partial<AiRouterConfig> & { clearApiKey?: boolean; projectId?: string }
+  ): Promise<AiRouterConfig> {
+    return requestJson<AiRouterConfig>('/api/v1/ai/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testAiConnection(draft?: Partial<AiRouterConfig>): Promise<AiConnectionProbeResult> {
+    return requestJson<AiConnectionProbeResult>('/api/v1/ai/test', {
+      method: 'POST',
+      body: JSON.stringify(draft ?? {}),
+    });
+  },
+
+  planAiIntent(payload: {
+    projectId: string;
+    prompt: string;
+    drawingDigest?: AiDrawingContextDigest | null;
+  }): Promise<AiPlanResponse> {
+    return requestJson<AiPlanResponse>('/api/v1/ai/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 };

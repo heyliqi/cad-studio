@@ -6,6 +6,7 @@
 import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import type {
+  AiDrawingContextDigest,
   AnalysisTask,
   Artifact,
   ArtifactKind,
@@ -286,15 +287,91 @@ export const useStudioStore = defineStore('studio', () => {
       throw new Error('未找到目标图纸版本');
     }
     if (entry.version.parseStatus === 'requires_converter') {
-      throw new Error(`版本 ${entry.version.fileName} 为未转换的原始 DWG，请配置外部转换器或选择 DXF 版本`);
+      throw new Error(`版本 ${entry.version.fileName} 为未转换的原始 DWG，请配置外部转换器或选择 DXF/矢量PDF 版本`);
+    }
+    if (entry.version.parseStatus === 'raster_pdf_unsupported') {
+      throw new Error(`版本 ${entry.version.fileName} 为扫描位图或加密 PDF，系统拒绝伪造矢量 CAD 坐标`);
     }
     const buf = await studioApi.fetchVersionBuffer(versionId, true);
+    const fmtUpper = entry.version.format.toUpperCase();
     const parsed = await parseDxfBufferHeadless(entry.version.fileName, buf, {
       resourceId: entry.resource.id,
       resourceVersionId: entry.version.id,
+      fileType: fmtUpper === 'PDF' ? 'PDF' : fmtUpper === 'DWG' ? 'DWG' : 'DXF',
     });
     registerParsedDrawing(parsed);
     return parsed;
+  }
+
+  function invalidateDrawingCache(versionId: string): void {
+    if (!drawingCache.value[versionId]) return;
+    const next = { ...drawingCache.value };
+    delete next[versionId];
+    drawingCache.value = next;
+  }
+
+  async function recalibratePdfScale(versionId: string, drawingScale: number): Promise<ResourceVersion | null> {
+    try {
+      const ver = await studioApi.reprocessPdfVersion(versionId, drawingScale);
+      invalidateDrawingCache(versionId);
+      await refreshProjectData();
+      showToast(`已按 1:${drawingScale} 重新标定矢量 PDF 派生坐标（原始 PDF 保持只读不可变）`);
+      return ver;
+    } catch (err) {
+      showToast(`PDF 比例标定失败: ${err instanceof Error ? err.message : String(err)}`, 4200);
+      return null;
+    }
+  }
+
+  async function triggerDwgOnDemandConvert(versionId: string): Promise<ResourceVersion | null> {
+    try {
+      const ver = await studioApi.convertDwgVersion(versionId);
+      invalidateDrawingCache(versionId);
+      await refreshProjectData();
+      showToast(`已通过进程隔离转换器生成派生 DXF: ${ver.fileName}`);
+      return ver;
+    } catch (err) {
+      showToast(`外挂 DWG 转换失败: ${err instanceof Error ? err.message : String(err)}`, 4500);
+      return null;
+    }
+  }
+
+  async function buildActiveDrawingDigest(): Promise<AiDrawingContextDigest | null> {
+    if (!active2DVersionId.value) return null;
+    try {
+      const drw = await ensureDrawingParsedHeadless(active2DVersionId.value);
+      const scale = drw.coordinateSystem.unitToMeterScale || 0.001;
+      const spanX = Number(((drw.extents.maxX - drw.extents.minX) * scale).toFixed(2));
+      const spanY = Number(((drw.extents.maxY - drw.extents.minY) * scale).toFixed(2));
+      const sampleTexts = drw.entities
+        .filter((e) => (e.type === 'TEXT' || e.type === 'MTEXT') && e.text)
+        .slice(0, 10)
+        .map((e) => e.text!);
+      const multiVer = Boolean(active2DEntry.value && (active2DEntry.value.resource.versions?.length ?? 0) >= 2);
+      return {
+        resourceVersionId: drw.resourceVersionId,
+        fileName: drw.fileName,
+        fileType: drw.fileType,
+        unit: drw.coordinateSystem.unit,
+        calibrated: drw.coordinateSystem.calibrated,
+        spanMeters: [spanX, spanY],
+        entityCount: drw.entityCount,
+        layers: drw.layers.slice(0, 24).map((l) => ({
+          name: l.name,
+          entityCount: l.entityCount,
+          role: l.semanticRole ?? 'unassigned',
+        })),
+        blocks: drw.blockDefinitions.slice(0, 20).map((b) => ({
+          name: b.name,
+          count: b.instanceCount,
+          tags: b.attributeTags,
+        })),
+        sampleTexts,
+        hasMultiVersions: multiVer,
+      };
+    } catch {
+      return null;
+    }
   }
 
   async function openResourceVersion(resource: Resource, versionId?: string, switchTab = true): Promise<void> {
@@ -317,7 +394,7 @@ export const useStudioStore = defineStore('studio', () => {
 
   async function uploadEngineeringFile(
     file: File,
-    opts?: { resourceId?: string; name?: string; versionLabel?: string; autoOpen?: boolean }
+    opts?: { resourceId?: string; name?: string; versionLabel?: string; pdfScale?: number; autoOpen?: boolean }
   ): Promise<{ resource: Resource; version: ResourceVersion } | null> {
     if (!activeProjectId.value) {
       showToast('请先创建或选择一个工程');
@@ -648,6 +725,10 @@ export const useStudioStore = defineStore('studio', () => {
     refreshProjectData,
     registerParsedDrawing,
     ensureDrawingParsedHeadless,
+    invalidateDrawingCache,
+    recalibratePdfScale,
+    triggerDwgOnDemandConvert,
+    buildActiveDrawingDigest,
     openResourceVersion,
     uploadEngineeringFile,
     loadPersistedBusinessObjects,

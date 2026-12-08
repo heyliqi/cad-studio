@@ -2,6 +2,23 @@
 
 所有重要的架构演进、真实引擎能力落地与合规变更均记录于此。
 
+## [0.3.0] - 2026-12-07（`develop` 分支深化演进）
+
+### 新增（Added）
+- **开源许可证评估与 GitHub 免费外挂 DWG 转换器沙箱体系（`ADR-004`, `scripts/converters/`）**：
+  - 完成项目开源许可证合规对比（首选推荐 `Apache-2.0`，确认前严格保持不擅自创建根 `LICENSE` 文件），梳理并对接 `DomCR/ACadSharp`（MIT）、`monozukuri-ai/ezdwg`（MIT）、`LibreDWG/libredwg` CLI、`LibreCAD/libdxfrw` CLI 与 `ODAFileConverter` 5 套免费外挂转换方案。
+  - 升级 `apps/api/internal/converter/dwg_bridge.go` 支持 `{input}`、`{output}`、`{input_dir}`、`{output_dir}`、`{input_name}`、`{input_stem}` 临时沙箱隔离转换、可执行文件探测与 `POST /api/v1/versions/{versionId}/convert-dwg` 按需触发端点。
+- **纯 Go 洁净室 PDF 矢量工程图预处理器（`apps/api/internal/converter/pdf_vector.go`）**：
+  - 零第三方依赖解析 ISO 32000-1 矢量 PDF（支持 `/FlateDecode`、PNG Predictor、`/ObjStm`、`/OCG` 原始 CAD 图层名还原、仿射变换矩阵栈、直线/矩形/三次贝塞尔曲线采样与 UTF-16BE 中文标注），自动输出标准 `AC1015` 派生 DXF 接入 M02/M04/M06/M07 全链路，支持 `1:N` 比例尺在线无损重标定，并诚实拦截扫描位图与加密 PDF。
+- **M06 复杂参数化几何与三维生成质量质检引擎（`@cad-studio/geometry`）**：
+  - 新增 DXF Bulge 圆弧精确采样与弧形龙骨玻璃幕墙（面板 + 竖挺 Mullion + 横梁 Transom）构建；
+  - 新增洁净室三维 Sutherland-Hodgman 半空间布尔裁剪算法（`clipPolygonByPlane3D`），支持双坡（`gable`）、四坡（`hip`）、单坡（`shed`）斜屋顶与山墙精确布尔求交闭合；
+  - 新增总平面车行道路（带尖角斜接限制 Miter-Limit Clamp 的中心线偏移放样 + 双侧抬高路缘石）与用地红线地块/广场/生态绿地多边形挤压建模；
+  - 新增五维确定性三维生成质量评分器（`evaluateParametricModelQuality`）与一键自动几何修复器（`autoRepairParametricConfig`）。
+- **M08 内/外网双模 OpenAI 兼容网关与五重确定性质量门禁（`apps/api/internal/ai/router.go`）**：
+  - 支持内网私有化（Ollama / vLLM）与外网公有云（DeepSeek / 通义千问 DashScope / OpenAI）双模配置，具备服务端密钥脱敏、内网出境锁、云元数据 SSRF 拦截与在线连通性契约实测；
+  - 落地“图纸真实 Schema 摘要锚定 + 五重质量门禁（工具白名单契约 → 虚构图层自动对齐 → 毫米/米物理量纲自动纠偏 → 三维闭合零 NaN 质检 → 沙箱无副作用试算预览与人工确认）+ `hybrid_auto` 异常自动降级”。
+
 ## [0.2.0-mvp] - 2026-12-07（`develop` 分支研发中）
 
 ### 新增（Added）

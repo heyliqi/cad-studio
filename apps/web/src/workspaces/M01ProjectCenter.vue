@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
-import type { Resource, ResourceVersion } from '@cad-studio/contracts';
+import { computed, onMounted, ref } from 'vue';
+import type { DwgConverterProfile, Resource, ResourceVersion } from '@cad-studio/contracts';
 import { studioApi } from '../api/client';
 import { useStudioStore } from '../stores/studio';
 import { formatBytes, formatShortTime, triggerBrowserDownload } from '../utils/export';
@@ -47,6 +47,16 @@ const fileSearch = ref('');
 const selectedResourceId = ref<string>('');
 const snapshotNameInput = ref('');
 const restoreInputRef = ref<HTMLInputElement | null>(null);
+const converterProfiles = ref<DwgConverterProfile[]>([]);
+
+onMounted(async () => {
+  try {
+    const res = await studioApi.listConverterProfiles();
+    converterProfiles.value = res.profiles;
+  } catch {
+    // Non-fatal
+  }
+});
 
 const filteredResources = computed(() => {
   const q = fileSearch.value.trim().toLowerCase();
@@ -304,6 +314,12 @@ async function handleRestoreCatalogJson(ev: Event) {
                 <td>
                   <span v-if="res.versions?.[0]?.parseStatus === 'requires_converter'" class="pill warn">
                     DWG {{ res.versions?.[0]?.dwgHeader?.versionCode }} · 需外部转换桥接
+                  </span>
+                  <span v-else-if="res.versions?.[0]?.parseStatus === 'raster_pdf_unsupported'" class="pill warn">
+                    扫描/加密 PDF · 拒绝伪造矢量
+                  </span>
+                  <span v-else-if="res.format === 'PDF' && res.versions?.[0]?.parseStatus === 'converted'" class="pill ok">
+                    矢量 PDF 已提取 (1:{{ res.versions?.[0]?.pdfInfo?.drawingScale ?? 100 }})
                   </span>
                   <span v-else class="pill ok">真实引擎可直接打开</span>
                 </td>
@@ -706,10 +722,17 @@ async function handleRestoreCatalogJson(ev: Event) {
                 <td><span class="pill ok">已启用</span></td>
               </tr>
               <tr>
+                <td><b>洁净室 PDF 矢量图纸预处理器</b></td>
+                <td><span class="pill ok">BSD-3 (Go Stdlib)</span></td>
+                <td>Go 后端内置</td>
+                <td>纯 Go 解析原生矢量 PDF 路径、Bezier 曲线、OCG CAD 图层与 UTF-16BE 中文标注，识别并拦截扫描位图 PDF</td>
+                <td><span class="pill ok">离线就绪</span></td>
+              </tr>
+              <tr>
                 <td><b>DWG 进程隔离转换桥接器</b></td>
-                <td><span class="pill warn">进程隔离</span></td>
-                <td>Go 后端子进程 CLI</td>
-                <td>通过环境变量 <code>CAD_DWG_CONVERTER_CMD</code> 调用外部授权转换器生成派生 DXF，不链接 GPL LibreDWG</td>
+                <td><span class="pill warn">进程隔离 CLI</span></td>
+                <td>Go 后端子进程沙箱</td>
+                <td>通过 <code>CAD_DWG_CONVERTER_CMD</code> 支持单文件与目录级 (<code>{input_dir}</code>/<code>{output_dir}</code>) 外挂免费转换器，不链接 GPL 库</td>
                 <td>
                   <span class="pill" :class="store.health?.dwgConverterConfigured ? 'ok' : 'warn'">
                     {{ store.health?.dwgConverterConfigured ? '已配置外部转换命令' : '未配置（仅执行头部检测）' }}
@@ -736,6 +759,75 @@ async function handleRestoreCatalogJson(ev: Event) {
                 <td>独立动态 Worker WASM</td>
                 <td>动态加载未修改 <code>/libs/occt/occt-import-js.wasm</code> 解析 STEP / IGES 工业装配模型，满足 LGPL 可替换要求</td>
                 <td><span class="pill ok">离线就绪</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>本项目开源许可证推荐方案（待项目所有者确认后写入根 LICENSE）</span>
+            <span class="pill warn">合规门禁保护中</span>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>候选开源许可证</th>
+                <th>与当前依赖兼容性</th>
+                <th>商业/政企集成友好度</th>
+                <th>专利保护</th>
+                <th>与 DWG 转换器配合方式与推荐结论</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><b>Apache-2.0（首选推荐）</b></td>
+                <td><span class="pill ok">100% 兼容</span></td>
+                <td>极高（允许政企/集成商二开与私有部署）</td>
+                <td><b>内置明确专利授权与反诉保护</b></td>
+                <td>主仓库保持零 GPL 纯净分发；用户部署时通过 <code>CAD_DWG_CONVERTER_CMD</code> 外挂 MIT 的 ACadSharp/ezdwg 或进程隔离的 LibreDWG CLI。</td>
+              </tr>
+              <tr>
+                <td><b>MPL-2.0（折中弱传染）</b></td>
+                <td><span class="pill ok">100% 兼容</span></td>
+                <td>高（文件级开源回馈，允许系统级商业组合）</td>
+                <td>内置明确专利条款</td>
+                <td>对本仓源码文件修改须继续开源，但允许企业作为独立模块集成；DWG 同样走进程外挂桥接。</td>
+              </tr>
+              <tr>
+                <td><b>GPL-3.0-or-later（强传染）</b></td>
+                <td><span class="pill ok">兼容</span></td>
+                <td>低（下游闭源商业分发受限）</td>
+                <td>内置专利条款</td>
+                <td>仅当希望强制所有下游衍生品开源，且希望前端直接打包 <code>@mlightcad/libredwg-web</code> WASM 时选用。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>GitHub 免费外挂 DWG 转换器即插即用目录 (CAD_DWG_CONVERTER_CMD)</span>
+            <span class="pill ok">{{ converterProfiles.length }} 套验证方案</span>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>方案名称与 GitHub 仓库</th>
+                <th>开源许可证</th>
+                <th>命令模板 (配置至 CAD_DWG_CONVERTER_CMD)</th>
+                <th>特点说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="prof in converterProfiles" :key="prof.id">
+                <td>
+                  <b>{{ prof.name }}</b>
+                  <div style="font-size: 10.5px; color: #677c91">{{ prof.repoUrl }}</div>
+                </td>
+                <td><span class="pill">{{ prof.license }}</span></td>
+                <td><code>{{ prof.commandTemplate }}</code></td>
+                <td style="font-size: 11.5px">{{ prof.notes }}</td>
               </tr>
             </tbody>
           </table>

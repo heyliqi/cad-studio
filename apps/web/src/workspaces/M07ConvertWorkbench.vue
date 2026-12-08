@@ -19,7 +19,9 @@ const candidateResources = computed(() => {
   if (convertCategory.value === 'model_3d') {
     return store.modelResources;
   }
-  return store.drawingResources.filter((r) => r.format === 'DXF');
+  return store.drawingResources.filter(
+    (r) => r.format === 'DXF' || r.versions?.[0]?.parseStatus === 'converted'
+  );
 });
 
 watch(
@@ -222,7 +224,7 @@ async function runBatch3DToGlb() {
           <b>真实支持转换矩阵</b><br />
           • 三维输入：<code>IFC</code>、<code>STEP/STP</code>、<code>IGES</code>、<code>OBJ</code>、<code>STL</code>、<code>GLB</code><br />
           • 三维输出：<code>GLB (glTF 2.0)</code>、<code>Binary STL</code>、<code>OBJ</code>、<code>PLY</code><br />
-          • 二维输出：<code>DXF -> 结构化图元 JSON / CSV</code><br />
+          • 二维输出：<code>DXF / 矢量 PDF / 已转换 DWG -> 结构化图元 JSON / CSV</code><br />
           • DWG 转换：通过进程隔离 <code>CAD_DWG_CONVERTER_CMD</code> 执行，绝不静默伪造。
         </div>
       </div>

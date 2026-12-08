@@ -48,18 +48,20 @@ FROM alpine:3.21 AS runtime
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates tzdata wget \
-  && mkdir -p /data /app/web /app/fixtures
+  && mkdir -p /data /app/web /app/fixtures /app/scripts/converters
 
 COPY --from=api-builder /out/cad-studio-server /app/cad-studio-server
 COPY --from=web-builder /build/apps/web/dist /app/web
 COPY tests/fixtures /app/fixtures
+COPY scripts/converters /app/scripts/converters
 
 ENV TZ=Asia/Shanghai \
     CAD_STUDIO_ADDR=":8080" \
     CAD_STUDIO_DATA_DIR="/data" \
     CAD_STUDIO_WEB_DIR="/app/web" \
     CAD_STUDIO_FIXTURES_DIR="/app/fixtures" \
-    CAD_DWG_CONVERTER_CMD=""
+    CAD_DWG_CONVERTER_CMD="" \
+    CAD_AI_MODE="hybrid_auto"
 
 VOLUME ["/data"]
 EXPOSE 8080
