@@ -142,6 +142,7 @@ func EnsureSeeded(ctx context.Context, st *store.Store, fixturesDir string) erro
 	_ = ingestFixture("", "园区巡检车辆模型 (car.glb)", "V1 GLB三维资产", "car.glb")
 	_ = ingestFixture("", "工业基准网格 (utah_teapot.stl)", "V1 STL网格", "utah_teapot.stl")
 	_ = ingestFixture("", "AutoCAD 2018 文件头校验样本.dwg", "V1 DWG头部样本", "sample_header_ac1032.dwg")
+	_ = ingestFixture("", "园区总图与弧形幕墙综合楼.pdf", "V1 1:100矢量PDF", "masterplan_site_v1.pdf")
 
 	return nil
 }

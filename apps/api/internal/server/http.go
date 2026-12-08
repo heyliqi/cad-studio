@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/heyliqi/cad-studio/apps/api/internal/ai"
 	"github.com/heyliqi/cad-studio/apps/api/internal/converter"
 	"github.com/heyliqi/cad-studio/apps/api/internal/domain"
 	"github.com/heyliqi/cad-studio/apps/api/internal/store"
@@ -33,6 +35,7 @@ func NewServer(st *store.Store, dwgBridge *converter.DwgBridge, webDir string) *
 	_ = mime.AddExtensionType(".stp", "application/step")
 	_ = mime.AddExtensionType(".step", "application/step")
 	_ = mime.AddExtensionType(".glb", "model/gltf-binary")
+	_ = mime.AddExtensionType(".pdf", "application/pdf")
 
 	s := &Server{
 		store:     st,
@@ -85,6 +88,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/versions/{versionId}", s.handleGetVersion)
 	s.mux.HandleFunc("GET /api/v1/versions/{versionId}/content", s.handleStreamVersion(false))
 	s.mux.HandleFunc("GET /api/v1/versions/{versionId}/render-content", s.handleStreamVersion(true))
+	s.mux.HandleFunc("POST /api/v1/versions/{versionId}/convert-dwg", s.handleConvertExistingDwg)
+	s.mux.HandleFunc("POST /api/v1/versions/{versionId}/pdf-preprocess", s.handleReprocessPdfScale)
+
+	// External DWG Converter Profiles Catalog
+	s.mux.HandleFunc("GET /api/v1/converters/profiles", s.handleListConverterProfiles)
 
 	// Business Objects (derived & human-reviewed extraction results)
 	s.mux.HandleFunc("GET /api/v1/versions/{versionId}/business-objects", s.handleListBusinessObjects)
@@ -117,6 +125,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/mcp/tools", s.handleMCPTools)
 	s.mux.HandleFunc("POST /api/v1/mcp/call", s.handleMCPCall)
 
+	// Grounded Intranet / External OpenAI-Compatible AI Router & 5-Gate Quality Control
+	s.mux.HandleFunc("GET /api/v1/ai/config", s.handleGetAiConfig)
+	s.mux.HandleFunc("PUT /api/v1/ai/config", s.handlePutAiConfig)
+	s.mux.HandleFunc("POST /api/v1/ai/test", s.handleTestAiConnection)
+	s.mux.HandleFunc("POST /api/v1/ai/plan", s.handleAiPlan)
+
 	// Static SPA & offline WASM / Font hosting
 	s.mux.HandleFunc("/", s.handleStaticSPA)
 }
@@ -124,19 +138,30 @@ func (s *Server) registerRoutes() {
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	sqliteOK := s.store.Ping() == nil
 	pCount, rCount, aCount := s.store.Counts()
+	aiCfg := s.store.GetAiRouterConfig()
+	aiScope := "offline"
+	aiConfigured := strings.TrimSpace(aiCfg.BaseURL) != "" && aiCfg.Mode != "deterministic_only"
+	if aiConfigured {
+		aiScope = ai.ClassifyEndpointScope(aiCfg.BaseURL)
+	}
 	writeJSON(w, http.StatusOK, domain.SystemHealthStatus{
-		Status:                 "ok",
-		Product:                "CAD Studio",
-		Version:                "0.2.0",
-		Arch:                   runtime.GOARCH,
-		OS:                     runtime.GOOS,
-		SQLiteReady:            sqliteOK,
-		DataDir:                s.store.DataDir(),
-		DwgConverterConfigured: s.dwgBridge != nil && s.dwgBridge.IsConfigured(),
-		ProjectCount:           pCount,
-		ResourceCount:          rCount,
-		ArtifactCount:          aCount,
-		UptimeSeconds:          int64(time.Since(s.startedAt).Seconds()),
+		Status:                  "ok",
+		Product:                 "CAD Studio",
+		Version:                 "0.3.0",
+		Arch:                    runtime.GOARCH,
+		OS:                      runtime.GOOS,
+		SQLiteReady:             sqliteOK,
+		DataDir:                 s.store.DataDir(),
+		DwgConverterConfigured:  s.dwgBridge != nil && s.dwgBridge.IsConfigured(),
+		DwgConverterBinaryFound: s.dwgBridge != nil && s.dwgBridge.ProbeBinary(),
+		PdfVectorParserReady:    true,
+		AiRouterMode:            aiCfg.Mode,
+		AiLlmConfigured:         aiConfigured,
+		AiNetworkScope:          aiScope,
+		ProjectCount:            pCount,
+		ResourceCount:           rCount,
+		ArtifactCount:           aCount,
+		UptimeSeconds:           int64(time.Since(s.startedAt).Seconds()),
 	})
 }
 
@@ -214,8 +239,14 @@ func (s *Server) handleUploadResource(w http.ResponseWriter, r *http.Request) {
 	resourceID := strings.TrimSpace(r.FormValue("resourceId"))
 	displayName := strings.TrimSpace(r.FormValue("name"))
 	versionLabel := strings.TrimSpace(r.FormValue("versionLabel"))
+	pdfScale := 100.0
+	if rawScale := strings.TrimSpace(r.FormValue("pdfScale")); rawScale != "" {
+		if sc, sErr := strconv.ParseFloat(rawScale, 64); sErr == nil && sc > 0 {
+			pdfScale = sc
+		}
+	}
 
-	res, ver, err := s.store.IngestResourceVersion(r.Context(), projectID, resourceID, displayName, versionLabel, header.Filename, file)
+	res, ver, err := s.store.IngestResourceVersionWithScale(r.Context(), projectID, resourceID, displayName, versionLabel, header.Filename, file, pdfScale)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -675,6 +706,166 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		"auditId": audit.ID,
 		"result":  result,
 	})
+}
+
+func (s *Server) handleListConverterProfiles(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured":  s.dwgBridge != nil && s.dwgBridge.IsConfigured(),
+		"binaryFound": s.dwgBridge != nil && s.dwgBridge.ProbeBinary(),
+		"profiles":    converter.ListSupportedConverterProfiles(),
+	})
+}
+
+func (s *Server) handleConvertExistingDwg(w http.ResponseWriter, r *http.Request) {
+	ver, err := s.store.ConvertExistingDwgVersion(r.Context(), r.PathValue("versionId"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ver)
+}
+
+func (s *Server) handleReprocessPdfScale(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DrawingScale float64 `json:"drawingScale"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DrawingScale <= 0 {
+		writeErr(w, http.StatusBadRequest, "请提供有效的图纸比例尺分母 drawingScale (例如 100 表示 1:100)")
+		return
+	}
+	ver, err := s.store.ReprocessPdfVersion(r.PathValue("versionId"), req.DrawingScale)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ver)
+}
+
+func (s *Server) handleGetAiConfig(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.store.GetAiRouterConfig()
+	writeJSON(w, http.StatusOK, ai.SanitizeConfigForClient(cfg))
+}
+
+func (s *Server) handlePutAiConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		domain.AiRouterConfig
+		ClearAPIKey bool   `json:"clearApiKey"`
+		ProjectID   string `json:"projectId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的 JSON 请求格式")
+		return
+	}
+	prev := s.store.GetAiRouterConfig()
+	merged, err := ai.MergeUpdatedConfig(prev, req.AiRouterConfig, req.ClearAPIKey)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.SaveAiRouterConfig(merged); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.ProjectID != "" {
+		_, _ = s.store.AppendAudit(domain.AuditRecord{
+			ProjectID: req.ProjectID,
+			Actor:     "user",
+			ToolName:  "update_ai_router_config",
+			Effect:    "config",
+			Status:    "confirmed_executed",
+			InputParams: map[string]any{
+				"mode":           merged.Mode,
+				"networkScope":   merged.NetworkScope,
+				"providerPreset": merged.ProviderPreset,
+				"baseUrl":        merged.BaseURL,
+				"model":          merged.Model,
+				"hasApiKey":      merged.HasAPIKey,
+			},
+			OutputSummary: fmt.Sprintf("已更新 AI 意图路由配置：模式=%s, 网络域=%s, 模型=%s", merged.Mode, merged.NetworkScope, merged.Model),
+		})
+	}
+	writeJSON(w, http.StatusOK, ai.SanitizeConfigForClient(merged))
+}
+
+func (s *Server) handleTestAiConnection(w http.ResponseWriter, r *http.Request) {
+	var draft domain.AiRouterConfig
+	_ = json.NewDecoder(r.Body).Decode(&draft)
+
+	stored := s.store.GetAiRouterConfig()
+	probeCfg := stored
+	if strings.TrimSpace(draft.BaseURL) != "" || draft.NetworkScope != "" || draft.Model != "" {
+		merged, err := ai.MergeUpdatedConfig(stored, draft, false)
+		if err != nil {
+			writeJSON(w, http.StatusOK, domain.AiConnectionProbeResult{
+				Reachable:        false,
+				NetworkScope:     draft.NetworkScope,
+				LatencyMs:        0,
+				StructuredJsonOk: false,
+				ModelEcho:        draft.Model,
+				Message:          err.Error(),
+			})
+			return
+		}
+		probeCfg = merged
+	}
+
+	res := ai.ProbeConnection(r.Context(), probeCfg)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAiPlan(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProjectID     string                         `json:"projectId"`
+		Prompt        string                         `json:"prompt"`
+		DrawingDigest *domain.AiDrawingContextDigest `json:"drawingDigest"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "无效 JSON 请求")
+		return
+	}
+	cfg := s.store.GetAiRouterConfig()
+	plan, err := ai.PlanIntent(r.Context(), cfg, req.Prompt, req.DrawingDigest)
+	if err != nil {
+		if req.ProjectID != "" {
+			_, _ = s.store.AppendAudit(domain.AuditRecord{
+				ProjectID:     req.ProjectID,
+				Actor:         "ai_planner",
+				ToolName:      "ai_intent_plan",
+				Effect:        "readonly",
+				Status:        "failed",
+				InputParams:   map[string]any{"prompt": req.Prompt, "mode": cfg.Mode},
+				OutputSummary: err.Error(),
+			})
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	// Readonly plans execute immediately on client without write mutation, while write/export plans enter mandatory human confirmation
+	if req.ProjectID != "" && plan.RequiresConfirmation {
+		verID := ""
+		if req.DrawingDigest != nil {
+			verID = req.DrawingDigest.ResourceVersionID
+		}
+		_, _ = s.store.AppendAudit(domain.AuditRecord{
+			ProjectID:         req.ProjectID,
+			Actor:             "ai_planner",
+			ToolName:          plan.ToolName,
+			Effect:            plan.Effect,
+			Status:            "planned",
+			ResourceVersionID: verID,
+			InputParams: map[string]any{
+				"prompt":       req.Prompt,
+				"routerSource": plan.Source,
+				"modelUsed":    plan.ModelUsed,
+				"qualityScore": plan.QualityScore,
+				"params":       plan.ValidatedParams,
+			},
+			OutputSummary: fmt.Sprintf("质量门禁评分 %d/100 通过，已生成参数预览等待人工确认 (%s)", plan.QualityScore, plan.IntentSummary),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, plan)
 }
 
 func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {

@@ -16,13 +16,39 @@ type CoordinateSystemSpec struct {
 }
 
 type DwgHeaderInspection struct {
-	IsDwg                bool   `json:"isDwg"`
-	VersionCode          string `json:"versionCode"`
-	ReleaseName          string `json:"releaseName"`
-	IsEncrypted          bool   `json:"isEncrypted"`
-	DerivedDxfVersionID  string `json:"derivedDxfVersionId,omitempty"`
-	ConverterAvailable   bool   `json:"converterAvailable"`
-	ComplianceNote       string `json:"complianceNote"`
+	IsDwg               bool   `json:"isDwg"`
+	VersionCode         string `json:"versionCode"`
+	ReleaseName         string `json:"releaseName"`
+	IsEncrypted         bool   `json:"isEncrypted"`
+	DerivedDxfVersionID string `json:"derivedDxfVersionId,omitempty"`
+	ConverterAvailable  bool   `json:"converterAvailable"`
+	ComplianceNote      string `json:"complianceNote"`
+}
+
+type PdfPreprocessInspection struct {
+	IsPdf           bool     `json:"isPdf"`
+	PdfVersion      string   `json:"pdfVersion"`
+	PageCount       int      `json:"pageCount"`
+	IsEncrypted     bool     `json:"isEncrypted"`
+	IsVectorReady   bool     `json:"isVectorReady"`
+	VectorPathCount int      `json:"vectorPathCount"`
+	TextCount       int      `json:"textCount"`
+	ImageCount      int      `json:"imageCount"`
+	DetectedLayers  []string `json:"detectedLayers"`
+	PageWidthMm     float64  `json:"pageWidthMm"`
+	PageHeightMm    float64  `json:"pageHeightMm"`
+	DrawingScale    float64  `json:"drawingScale"`
+	Note            string   `json:"note"`
+}
+
+type DwgConverterProfile struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	RepoURL         string `json:"repoUrl"`
+	License         string `json:"license"`
+	IsolationMode   string `json:"isolationMode"`
+	CommandTemplate string `json:"commandTemplate"`
+	Notes           string `json:"notes"`
 }
 
 type Project struct {
@@ -67,10 +93,11 @@ type ResourceVersion struct {
 	DownloadURL      string                 `json:"downloadUrl"`
 	DerivedRenderURL string                 `json:"derivedRenderUrl,omitempty"`
 	CoordinateSystem CoordinateSystemSpec   `json:"coordinateSystem"`
-	ParseStatus      string                 `json:"parseStatus"` // ready | converted | requires_converter | failed
-	DwgHeader        *DwgHeaderInspection   `json:"dwgHeader,omitempty"`
-	Metadata         map[string]any         `json:"metadata,omitempty"`
-	CreatedAt        string                 `json:"createdAt"`
+	ParseStatus      string                   `json:"parseStatus"` // ready | converted | requires_converter | raster_pdf_unsupported | failed
+	DwgHeader        *DwgHeaderInspection     `json:"dwgHeader,omitempty"`
+	PdfInfo          *PdfPreprocessInspection `json:"pdfInfo,omitempty"`
+	Metadata         map[string]any           `json:"metadata,omitempty"`
+	CreatedAt        string                   `json:"createdAt"`
 }
 
 type SourceReference struct {
@@ -200,23 +227,101 @@ type AuditRecord struct {
 }
 
 type SystemHealthStatus struct {
-	Status                 string `json:"status"`
-	Product                string `json:"product"`
-	Version                string `json:"version"`
-	Arch                   string `json:"arch"`
-	OS                     string `json:"os"`
-	SQLiteReady            bool   `json:"sqliteReady"`
-	DataDir                string `json:"dataDir"`
-	DwgConverterConfigured bool   `json:"dwgConverterConfigured"`
-	ProjectCount           int    `json:"projectCount"`
-	ResourceCount          int    `json:"resourceCount"`
-	ArtifactCount          int    `json:"artifactCount"`
-	UptimeSeconds          int64  `json:"uptimeSeconds"`
+	Status                  string `json:"status"`
+	Product                 string `json:"product"`
+	Version                 string `json:"version"`
+	Arch                    string `json:"arch"`
+	OS                      string `json:"os"`
+	SQLiteReady             bool   `json:"sqliteReady"`
+	DataDir                 string `json:"dataDir"`
+	DwgConverterConfigured  bool   `json:"dwgConverterConfigured"`
+	DwgConverterBinaryFound bool   `json:"dwgConverterBinaryFound"`
+	PdfVectorParserReady    bool   `json:"pdfVectorParserReady"`
+	AiRouterMode            string `json:"aiRouterMode"`
+	AiLlmConfigured         bool   `json:"aiLlmConfigured"`
+	AiNetworkScope          string `json:"aiNetworkScope"`
+	ProjectCount            int    `json:"projectCount"`
+	ResourceCount           int    `json:"resourceCount"`
+	ArtifactCount           int    `json:"artifactCount"`
+	UptimeSeconds           int64  `json:"uptimeSeconds"`
+}
+
+type AiRouterConfig struct {
+	Mode            string  `json:"mode"`           // deterministic_only | hybrid_auto | llm_strict
+	NetworkScope    string  `json:"networkScope"`   // intranet | external
+	ProviderPreset  string  `json:"providerPreset"` // ollama_local | vllm_intranet | deepseek | qwen_dashscope | openai | custom_openai
+	BaseURL         string  `json:"baseUrl"`
+	Model           string  `json:"model"`
+	APIKey          string  `json:"apiKey,omitempty"`
+	APIKeyMasked    string  `json:"apiKeyMasked,omitempty"`
+	HasAPIKey       bool    `json:"hasApiKey"`
+	Temperature     float64 `json:"temperature"`
+	TimeoutSec      int     `json:"timeoutSec"`
+	MinQualityScore int     `json:"minQualityScore"`
+}
+
+type AiConnectionProbeResult struct {
+	Reachable        bool   `json:"reachable"`
+	NetworkScope     string `json:"networkScope"`
+	LatencyMs        int64  `json:"latencyMs"`
+	StructuredJsonOk bool   `json:"structuredJsonOk"`
+	ModelEcho        string `json:"modelEcho"`
+	Message          string `json:"message"`
+}
+
+type AiDrawingLayerBrief struct {
+	Name        string `json:"name"`
+	EntityCount int    `json:"entityCount"`
+	Role        string `json:"role"`
+}
+
+type AiDrawingBlockBrief struct {
+	Name  string   `json:"name"`
+	Count int      `json:"count"`
+	Tags  []string `json:"tags"`
+}
+
+type AiDrawingContextDigest struct {
+	ResourceVersionID string                `json:"resourceVersionId"`
+	FileName          string                `json:"fileName"`
+	FileType          string                `json:"fileType"`
+	Unit              string                `json:"unit"`
+	Calibrated        bool                  `json:"calibrated"`
+	SpanMeters        [2]float64            `json:"spanMeters"`
+	EntityCount       int                   `json:"entityCount"`
+	Layers            []AiDrawingLayerBrief `json:"layers"`
+	Blocks            []AiDrawingBlockBrief `json:"blocks"`
+	SampleTexts       []string              `json:"sampleTexts"`
+	HasMultiVersions  bool                  `json:"hasMultiVersions"`
+}
+
+type AiQualityGateItem struct {
+	Gate   string `json:"gate"`   // schema | grounding | unit_bounds | geometry_closure | dry_run
+	Label  string `json:"label"`
+	Status string `json:"status"` // pass | auto_fixed | warn | fail
+	Detail string `json:"detail"`
+}
+
+type AiPlanResponse struct {
+	Source               string              `json:"source"`       // llm_grounded | deterministic_fallback | deterministic_local
+	NetworkScope         string              `json:"networkScope"` // offline | intranet | external
+	ModelUsed            string              `json:"modelUsed"`
+	LatencyMs            int64               `json:"latencyMs"`
+	IntentSummary        string              `json:"intentSummary"`
+	ReasoningNote        string              `json:"reasoningNote"`
+	ToolName             string              `json:"toolName"`
+	Effect               string              `json:"effect"` // readonly | write_derived | export_file
+	RequiresConfirmation bool                `json:"requiresConfirmation"`
+	ValidatedParams      map[string]any      `json:"validatedParams"`
+	QualityScore         int                 `json:"qualityScore"`
+	QualityPassed        bool                `json:"qualityPassed"`
+	QualityGates         []AiQualityGateItem `json:"qualityGates"`
+	FallbackReason       string              `json:"fallbackReason,omitempty"`
 }
 
 func ClassifyResourceKind(format string) string {
 	switch strings.ToUpper(format) {
-	case "DXF", "DWG":
+	case "DXF", "DWG", "PDF":
 		return "drawing_2d"
 	case "IFC", "STEP", "STP", "IGES", "IGS", "BREP", "BRP", "GLB", "GLTF", "OBJ", "STL", "PLY", "FBX", "3DM", "3DS", "OFF", "BIM":
 		return "model_3d"

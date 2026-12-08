@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/heyliqi/cad-studio/apps/api/internal/ai"
 	"github.com/heyliqi/cad-studio/apps/api/internal/converter"
 	"github.com/heyliqi/cad-studio/apps/api/internal/domain"
 	_ "modernc.org/sqlite"
@@ -128,6 +129,7 @@ CREATE TABLE IF NOT EXISTS resource_versions (
 	coord_json TEXT NOT NULL,
 	parse_status TEXT NOT NULL,
 	dwg_header_json TEXT NOT NULL DEFAULT '',
+	pdf_info_json TEXT NOT NULL DEFAULT '',
 	metadata_json TEXT NOT NULL DEFAULT '{}',
 	created_at TEXT NOT NULL
 );
@@ -226,8 +228,12 @@ CREATE TABLE IF NOT EXISTS audit_records (
 	created_at TEXT NOT NULL
 );
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// Idempotent online migration for existing persistent SQLite volumes (/data/cad_studio.db)
+	_, _ = s.db.Exec(`ALTER TABLE resource_versions ADD COLUMN pdf_info_json TEXT NOT NULL DEFAULT ''`)
+	return nil
 }
 
 func (s *Store) Counts() (projects, resources, artifacts int) {
@@ -345,6 +351,10 @@ func (s *Store) UpdateProject(id, name, category, description, status string) (*
 // --- Resources & Immutable Versions ---
 
 func (s *Store) IngestResourceVersion(ctx context.Context, projectID, existingResourceID, displayName, versionLabel, origFilename string, reader io.Reader) (*domain.Resource, *domain.ResourceVersion, error) {
+	return s.IngestResourceVersionWithScale(ctx, projectID, existingResourceID, displayName, versionLabel, origFilename, reader, 100.0)
+}
+
+func (s *Store) IngestResourceVersionWithScale(ctx context.Context, projectID, existingResourceID, displayName, versionLabel, origFilename string, reader io.Reader, pdfScale float64) (*domain.Resource, *domain.ResourceVersion, error) {
 	proj, err := s.GetProject(projectID)
 	if err != nil || proj == nil {
 		return nil, nil, fmt.Errorf("目标工程不存在")
@@ -454,6 +464,8 @@ func (s *Store) IngestResourceVersion(ctx context.Context, projectID, existingRe
 	coordSpec := domain.DefaultCoordinateSpecForFile(ext, headerSample)
 	parseStatus := "ready"
 	var dwgHeader *domain.DwgHeaderInspection
+	var pdfInfo *domain.PdfPreprocessInspection
+	metaMap := map[string]any{}
 	derivedRelPath := ""
 
 	if ext == "DWG" {
@@ -481,6 +493,37 @@ func (s *Store) IngestResourceVersion(ctx context.Context, projectID, existingRe
 		} else {
 			parseStatus = "requires_converter"
 		}
+	} else if ext == "PDF" {
+		if pdfScale <= 0 {
+			pdfScale = 100.0
+		}
+		rawPdf, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			parseStatus = "failed"
+		} else {
+			info, dxfBytes, pErr := converter.InspectAndConvertVectorPDF(rawPdf, pdfScale)
+			pdfInfo = info
+			if pErr != nil || info == nil || !info.IsPdf {
+				parseStatus = "failed"
+			} else if info.IsVectorReady && len(dxfBytes) > 0 {
+				candRel := filepath.Join("derived", projectID, verID+".dxf")
+				candAbs := filepath.Join(s.dataDir, candRel)
+				if mkErr := os.MkdirAll(filepath.Dir(candAbs), 0o755); mkErr == nil {
+					if wErr := os.WriteFile(candAbs, dxfBytes, 0o444); wErr == nil {
+						derivedRelPath = candRel
+						parseStatus = "converted"
+						headSlice := dxfBytes
+						if len(headSlice) > 8192 {
+							headSlice = headSlice[:8192]
+						}
+						coordSpec = domain.DefaultCoordinateSpecForFile("DXF", headSlice)
+						metaMap["pdfScale"] = info.DrawingScale
+					}
+				}
+			} else {
+				parseStatus = "raster_pdf_unsupported"
+			}
+		}
 	}
 
 	coordBytes, _ := json.Marshal(coordSpec)
@@ -488,6 +531,11 @@ func (s *Store) IngestResourceVersion(ctx context.Context, projectID, existingRe
 	if dwgHeader != nil {
 		dwgBytes, _ = json.Marshal(dwgHeader)
 	}
+	pdfBytes := []byte("")
+	if pdfInfo != nil {
+		pdfBytes, _ = json.Marshal(pdfInfo)
+	}
+	metaBytes, _ := json.Marshal(metaMap)
 	now := nowISO()
 	kind := domain.ClassifyResourceKind(ext)
 
@@ -518,11 +566,11 @@ func (s *Store) IngestResourceVersion(ctx context.Context, projectID, existingRe
 		INSERT INTO resource_versions (
 			id, resource_id, project_id, version_no, version_label, file_name, format,
 			byte_size, sha256, storage_path, derived_dxf_path, coord_json, parse_status,
-			dwg_header_json, metadata_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
+			dwg_header_json, pdf_info_json, metadata_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, verID, resID, projectID, nextVerNo, versionLabel, origFilename, ext,
 		totalBytes, shaHex, relPath, derivedRelPath, string(coordBytes), parseStatus,
-		string(dwgBytes), now)
+		string(dwgBytes), string(pdfBytes), string(metaBytes), now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -540,12 +588,18 @@ func (s *Store) IngestResourceVersion(ctx context.Context, projectID, existingRe
 	return res, ver, err
 }
 
-func (s *Store) hydrateVersion(v *domain.ResourceVersion, coordJSON, dwgJSON, metaJSON string) {
+func (s *Store) hydrateVersion(v *domain.ResourceVersion, coordJSON, dwgJSON, pdfJSON, metaJSON string) {
 	_ = json.Unmarshal([]byte(coordJSON), &v.CoordinateSystem)
 	if dwgJSON != "" {
 		var dh domain.DwgHeaderInspection
 		if err := json.Unmarshal([]byte(dwgJSON), &dh); err == nil {
 			v.DwgHeader = &dh
+		}
+	}
+	if pdfJSON != "" {
+		var pi domain.PdfPreprocessInspection
+		if err := json.Unmarshal([]byte(pdfJSON), &pi); err == nil {
+			v.PdfInfo = &pi
 		}
 	}
 	if metaJSON != "" {
@@ -559,16 +613,16 @@ func (s *Store) hydrateVersion(v *domain.ResourceVersion, coordJSON, dwgJSON, me
 
 func (s *Store) GetVersion(versionID string) (*domain.ResourceVersion, error) {
 	var v domain.ResourceVersion
-	var coordJSON, dwgJSON, metaJSON string
+	var coordJSON, dwgJSON, pdfJSON, metaJSON string
 	err := s.db.QueryRow(`
 		SELECT id, resource_id, project_id, version_no, version_label, file_name, format,
 		       byte_size, sha256, storage_path, derived_dxf_path, coord_json, parse_status,
-		       dwg_header_json, metadata_json, created_at
+		       dwg_header_json, pdf_info_json, metadata_json, created_at
 		FROM resource_versions WHERE id = ?
 	`, versionID).Scan(
 		&v.ID, &v.ResourceID, &v.ProjectID, &v.VersionNo, &v.VersionLabel, &v.FileName, &v.Format,
 		&v.ByteSize, &v.SHA256, &v.StoragePath, &v.DerivedDxfPath, &coordJSON, &v.ParseStatus,
-		&dwgJSON, &metaJSON, &v.CreatedAt,
+		&dwgJSON, &pdfJSON, &metaJSON, &v.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -576,7 +630,7 @@ func (s *Store) GetVersion(versionID string) (*domain.ResourceVersion, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.hydrateVersion(&v, coordJSON, dwgJSON, metaJSON)
+	s.hydrateVersion(&v, coordJSON, dwgJSON, pdfJSON, metaJSON)
 	return &v, nil
 }
 
@@ -584,7 +638,7 @@ func (s *Store) ListVersionsForResource(resourceID string) ([]domain.ResourceVer
 	rows, err := s.db.Query(`
 		SELECT id, resource_id, project_id, version_no, version_label, file_name, format,
 		       byte_size, sha256, storage_path, derived_dxf_path, coord_json, parse_status,
-		       dwg_header_json, metadata_json, created_at
+		       dwg_header_json, pdf_info_json, metadata_json, created_at
 		FROM resource_versions WHERE resource_id = ? ORDER BY version_no DESC
 	`, resourceID)
 	if err != nil {
@@ -594,18 +648,130 @@ func (s *Store) ListVersionsForResource(resourceID string) ([]domain.ResourceVer
 	out := []domain.ResourceVersion{}
 	for rows.Next() {
 		var v domain.ResourceVersion
-		var coordJSON, dwgJSON, metaJSON string
+		var coordJSON, dwgJSON, pdfJSON, metaJSON string
 		if err := rows.Scan(
 			&v.ID, &v.ResourceID, &v.ProjectID, &v.VersionNo, &v.VersionLabel, &v.FileName, &v.Format,
 			&v.ByteSize, &v.SHA256, &v.StoragePath, &v.DerivedDxfPath, &coordJSON, &v.ParseStatus,
-			&dwgJSON, &metaJSON, &v.CreatedAt,
+			&dwgJSON, &pdfJSON, &metaJSON, &v.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
-		s.hydrateVersion(&v, coordJSON, dwgJSON, metaJSON)
+		s.hydrateVersion(&v, coordJSON, dwgJSON, pdfJSON, metaJSON)
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// ReprocessPdfVersion regenerates only the derived DXF cache for a vector PDF version at a new drawing scale (1:N),
+// leaving the original immutable 0444 PDF blob completely untouched.
+func (s *Store) ReprocessPdfVersion(versionID string, drawingScale float64) (*domain.ResourceVersion, error) {
+	ver, err := s.GetVersion(versionID)
+	if err != nil || ver == nil {
+		return nil, fmt.Errorf("目标版本不存在")
+	}
+	if strings.ToUpper(ver.Format) != "PDF" {
+		return nil, fmt.Errorf("该版本不是 PDF 工程图纸（当前格式：%s）", ver.Format)
+	}
+	if drawingScale <= 0 || drawingScale > 10000 {
+		return nil, fmt.Errorf("比例尺分母须在 (0, 10000] 区间")
+	}
+	origAbs := filepath.Join(s.dataDir, ver.StoragePath)
+	rawPdf, err := os.ReadFile(origAbs)
+	if err != nil {
+		return nil, fmt.Errorf("读取不可变原件失败: %w", err)
+	}
+	info, dxfBytes, pErr := converter.InspectAndConvertVectorPDF(rawPdf, drawingScale)
+	if pErr != nil || info == nil || !info.IsVectorReady || len(dxfBytes) == 0 {
+		msg := "该 PDF 不包含可转换的矢量几何路径"
+		if info != nil && info.Note != "" {
+			msg = info.Note
+		}
+		return nil, fmt.Errorf("%s", msg)
+	}
+
+	candRel := filepath.Join("derived", ver.ProjectID, ver.ID+".dxf")
+	candAbs := filepath.Join(s.dataDir, candRel)
+	if err := os.MkdirAll(filepath.Dir(candAbs), 0o755); err != nil {
+		return nil, err
+	}
+	// Replace derived cache file (never touching blobs/)
+	_ = os.Chmod(candAbs, 0o644)
+	_ = os.Remove(candAbs)
+	if err := os.WriteFile(candAbs, dxfBytes, 0o444); err != nil {
+		return nil, err
+	}
+
+	headSlice := dxfBytes
+	if len(headSlice) > 8192 {
+		headSlice = headSlice[:8192]
+	}
+	coordSpec := domain.DefaultCoordinateSpecForFile("DXF", headSlice)
+	coordBytes, _ := json.Marshal(coordSpec)
+	pdfBytes, _ := json.Marshal(info)
+	meta := ver.Metadata
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["pdfScale"] = info.DrawingScale
+	metaBytes, _ := json.Marshal(meta)
+
+	_, err = s.db.Exec(`
+		UPDATE resource_versions
+		SET derived_dxf_path = ?, coord_json = ?, parse_status = 'converted', pdf_info_json = ?, metadata_json = ?
+		WHERE id = ?
+	`, candRel, string(coordBytes), string(pdfBytes), string(metaBytes), ver.ID)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetVersion(ver.ID)
+}
+
+// ConvertExistingDwgVersion invokes the process-isolated DwgBridge on an already-ingested immutable DWG version.
+func (s *Store) ConvertExistingDwgVersion(ctx context.Context, versionID string) (*domain.ResourceVersion, error) {
+	ver, err := s.GetVersion(versionID)
+	if err != nil || ver == nil {
+		return nil, fmt.Errorf("目标版本不存在")
+	}
+	if strings.ToUpper(ver.Format) != "DWG" {
+		return nil, fmt.Errorf("该版本不是 DWG 文件")
+	}
+	if s.dwgBridge == nil || !s.dwgBridge.IsConfigured() {
+		return nil, fmt.Errorf("后端尚未通过 CAD_DWG_CONVERTER_CMD 配置外部进程隔离 DWG 转换器")
+	}
+	origAbs := filepath.Join(s.dataDir, ver.StoragePath)
+	candRel := filepath.Join("derived", ver.ProjectID, ver.ID+".dxf")
+	candAbs := filepath.Join(s.dataDir, candRel)
+	_ = os.Chmod(candAbs, 0o644)
+	_ = os.Remove(candAbs)
+
+	if err := s.dwgBridge.ConvertToDerivedDxf(ctx, origAbs, candAbs); err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(candAbs, 0o444)
+
+	headBytes, _ := os.ReadFile(candAbs)
+	if len(headBytes) > 8192 {
+		headBytes = headBytes[:8192]
+	}
+	coordSpec := domain.DefaultCoordinateSpecForFile("DXF", headBytes)
+	coordBytes, _ := json.Marshal(coordSpec)
+
+	origHead, _ := os.ReadFile(origAbs)
+	if len(origHead) > 64 {
+		origHead = origHead[:64]
+	}
+	dwgHeader := domain.InspectDwgHeader(origHead, true)
+	dwgBytes, _ := json.Marshal(dwgHeader)
+
+	_, err = s.db.Exec(`
+		UPDATE resource_versions
+		SET derived_dxf_path = ?, coord_json = ?, parse_status = 'converted', dwg_header_json = ?
+		WHERE id = ?
+	`, candRel, string(coordBytes), string(dwgBytes), ver.ID)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetVersion(ver.ID)
 }
 
 func (s *Store) GetResource(resourceID string) (*domain.Resource, error) {
@@ -1006,6 +1172,10 @@ func (s *Store) GetSettings() (map[string]any, error) {
 		if err := rows.Scan(&k, &vJ); err != nil {
 			return nil, err
 		}
+		if k == "ai_router_secret" {
+			// Never expose raw secret key in public settings or backup bundles
+			continue
+		}
 		var val any
 		if err := json.Unmarshal([]byte(vJ), &val); err == nil {
 			res[k] = val
@@ -1022,6 +1192,9 @@ func (s *Store) PutSettings(values map[string]any) error {
 	defer func() { _ = tx.Rollback() }()
 	now := nowISO()
 	for k, v := range values {
+		if k == "ai_router_secret" {
+			continue
+		}
 		b, err := json.Marshal(v)
 		if err != nil {
 			continue
@@ -1034,6 +1207,37 @@ func (s *Store) PutSettings(values map[string]any) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *Store) GetAiRouterConfig() domain.AiRouterConfig {
+	def := ai.DefaultConfigFromEnv()
+	var raw string
+	err := s.db.QueryRow(`SELECT value_json FROM system_settings WHERE key = 'ai_router_secret'`).Scan(&raw)
+	if err != nil || raw == "" {
+		return def
+	}
+	var saved domain.AiRouterConfig
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return def
+	}
+	if saved.Mode == "" {
+		saved.Mode = def.Mode
+	}
+	saved.HasAPIKey = strings.TrimSpace(saved.APIKey) != ""
+	saved.APIKeyMasked = ai.MaskAPIKey(saved.APIKey)
+	return saved
+}
+
+func (s *Store) SaveAiRouterConfig(cfg domain.AiRouterConfig) error {
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO system_settings (key, value_json, updated_at) VALUES ('ai_router_secret', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+	`, string(b), nowISO())
+	return err
 }
 
 func (s *Store) AppendAudit(rec domain.AuditRecord) (*domain.AuditRecord, error) {
