@@ -15,6 +15,8 @@ import type {
   ExtractionCategory,
   ExtractionRule,
   ExtractionTemplate,
+  ModelQualityCheckItem,
+  ModelQualityReport,
   QualityIssueItem,
   SourceReference,
 } from '@cad-studio/contracts';
@@ -697,7 +699,7 @@ export function compareDrawings(
   };
 }
 
-// --- 4. Clean-Room Parametric 3D Building Builder & Real GLB Exporter (M06) ---
+// --- 4. Clean-Room Parametric 3D Building, Curved Curtain Wall, Sloped Roof Boolean Clipper & Masterplan Site Builder (M06) ---
 
 export interface ParametricFloorSpec {
   id: string;
@@ -717,6 +719,10 @@ export interface ParametricWallSpec {
   x2: number;
   y2: number;
   exterior: boolean;
+  /** DXF bulge = tan(sweepAngle / 4). 0 = straight, >0 = CCW circular arc, <0 = CW circular arc */
+  bulge?: number;
+  /** Render as full-height mullioned glass curtain wall bay */
+  isCurtain?: boolean;
   sourceHandle?: string;
 }
 
@@ -744,6 +750,28 @@ export interface ParametricDevicePlacement {
   sourceHandle?: string;
 }
 
+export interface ParametricPlotSpec {
+  id: string;
+  name: string;
+  usage: 'parcel' | 'greenbelt' | 'plaza' | 'parking';
+  polygon: CadPoint2D[];
+  elevationM: number;
+  thicknessM: number;
+  sourceHandle?: string;
+}
+
+export interface ParametricRoadSpec {
+  id: string;
+  name: string;
+  centerline: CadPoint2D[];
+  widthM: number;
+  curbWidthM: number;
+  elevationM: number;
+  sourceHandle?: string;
+}
+
+export type ParametricRoofType = 'flat' | 'gable' | 'hip' | 'shed';
+
 export interface ParametricBuildingConfig {
   sourceVersionId?: string;
   sourceFileName: string;
@@ -754,9 +782,312 @@ export interface ParametricBuildingConfig {
   openings: ParametricOpeningSpec[];
   devices: ParametricDevicePlacement[];
   facadeStyle: 'curtain_wall' | 'ribbon_window' | 'concrete';
+  roofType?: ParametricRoofType;
+  roofPitchDeg?: number;
+  roofOverhangM?: number;
   parapetHeightM: number;
   includePodium: boolean;
   includeEntrance: boolean;
+  siteEnabled?: boolean;
+  plots?: ParametricPlotSpec[];
+  roads?: ParametricRoadSpec[];
+}
+
+export interface Vec3Plain {
+  x: number;
+  y: number;
+  z: number;
+}
+
+/**
+ * Exact DXF circular arc sampler from start/end chord and bulge = tan(theta / 4).
+ */
+export function sampleBulgeArc2D(
+  p1: CadPoint2D,
+  p2: CadPoint2D,
+  bulge = 0,
+  maxChordM = 0.6
+): CadPoint2D[] {
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const chord = Math.hypot(dx, dy);
+  if (chord < 1e-6) return [{ x: p1.x, y: p1.y }];
+  if (!Number.isFinite(bulge) || Math.abs(bulge) < 1e-4) {
+    return [
+      { x: p1.x, y: p1.y },
+      { x: p2.x, y: p2.y },
+    ];
+  }
+  const b = Math.max(-4, Math.min(4, bulge));
+  const theta = 4 * Math.atan(b);
+  const sinHalf = Math.sin(Math.abs(theta) / 2);
+  if (sinHalf < 1e-6) {
+    return [
+      { x: p1.x, y: p1.y },
+      { x: p2.x, y: p2.y },
+    ];
+  }
+  const radius = chord / (2 * sinHalf);
+  const mx = (p1.x + p2.x) / 2;
+  const my = (p1.y + p2.y) / 2;
+  const nx = -dy / chord;
+  const ny = dx / chord;
+  const centerDist = (chord * (1 - b * b)) / (4 * b);
+  const cx = mx + nx * centerDist;
+  const cy = my + ny * centerDist;
+
+  const startAng = Math.atan2(p1.y - cy, p1.x - cx);
+  const arcLen = radius * Math.abs(theta);
+  const steps = Math.max(8, Math.min(64, Math.ceil(arcLen / Math.max(0.2, maxChordM))));
+  const pts: CadPoint2D[] = [];
+  for (let i = 0; i <= steps; i++) {
+    if (i === 0) {
+      pts.push({ x: p1.x, y: p1.y });
+    } else if (i === steps) {
+      pts.push({ x: p2.x, y: p2.y });
+    } else {
+      const ang = startAng + (theta * i) / steps;
+      pts.push({
+        x: cx + radius * Math.cos(ang),
+        y: cy + radius * Math.sin(ang),
+      });
+    }
+  }
+  return pts;
+}
+
+export function wallEffectiveLengthM(w: ParametricWallSpec): number {
+  const chord = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+  const b = w.bulge ?? 0;
+  if (chord < 1e-6 || !Number.isFinite(b) || Math.abs(b) < 1e-4) return chord;
+  const theta = 4 * Math.atan(Math.max(-4, Math.min(4, b)));
+  const radius = chord / (2 * Math.sin(Math.abs(theta) / 2));
+  return radius * Math.abs(theta);
+}
+
+/**
+ * Clean-room Sutherland-Hodgman 3D half-space polygon boolean clipper.
+ * Retains vertices inside n·p + planeConstant <= 0.
+ */
+export function clipPolygonByPlane3D(
+  poly: Vec3Plain[],
+  planeNormal: Vec3Plain,
+  planeConstant: number
+): Vec3Plain[] {
+  if (poly.length < 3) return [];
+  const evalDist = (p: Vec3Plain) =>
+    planeNormal.x * p.x + planeNormal.y * p.y + planeNormal.z * p.z + planeConstant;
+  const eps = 1e-7;
+  const out: Vec3Plain[] = [];
+
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const da = evalDist(a);
+    const db = evalDist(b);
+    const aIn = da <= eps;
+    const bIn = db <= eps;
+
+    if (aIn && bIn) {
+      out.push(b);
+    } else if (aIn && !bIn) {
+      const denom = da - db;
+      if (Math.abs(denom) > 1e-12) {
+        const t = da / denom;
+        out.push({
+          x: a.x + (b.x - a.x) * t,
+          y: a.y + (b.y - a.y) * t,
+          z: a.z + (b.z - a.z) * t,
+        });
+      }
+    } else if (!aIn && bIn) {
+      const denom = da - db;
+      if (Math.abs(denom) > 1e-12) {
+        const t = da / denom;
+        out.push({
+          x: a.x + (b.x - a.x) * t,
+          y: a.y + (b.y - a.y) * t,
+          z: a.z + (b.z - a.z) * t,
+        });
+      }
+      out.push(b);
+    }
+  }
+
+  // Deduplicate near-coincident consecutive vertices
+  const cleaned: Vec3Plain[] = [];
+  for (const p of out) {
+    const prev = cleaned[cleaned.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y, p.z - prev.z) > 1e-5) {
+      cleaned.push(p);
+    }
+  }
+  if (
+    cleaned.length >= 2 &&
+    Math.hypot(
+      cleaned[0].x - cleaned[cleaned.length - 1].x,
+      cleaned[0].y - cleaned[cleaned.length - 1].y,
+      cleaned[0].z - cleaned[cleaned.length - 1].z
+    ) <= 1e-5
+  ) {
+    cleaned.pop();
+  }
+  return cleaned.length >= 3 ? cleaned : [];
+}
+
+/**
+ * Miter-clamped 2D polyline offset sweep producing a closed ribbon polygon for masterplan roads/curbs.
+ */
+export function buildPolylineRibbonPolygon2D(
+  centerline: CadPoint2D[],
+  halfWidthM: number,
+  offsetCenterM = 0
+): CadPoint2D[] {
+  if (!centerline || centerline.length < 2 || halfWidthM <= 1e-4) return [];
+  const pts: CadPoint2D[] = [];
+  for (const p of centerline) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    const prev = pts[pts.length - 1];
+    if (!prev || distance2D(prev, p) > 1e-3) {
+      pts.push({ x: p.x, y: p.y });
+    }
+  }
+  if (pts.length < 2) return [];
+
+  const leftRail: CadPoint2D[] = [];
+  const rightRail: CadPoint2D[] = [];
+
+  for (let i = 0; i < pts.length; i++) {
+    const pPrev = i > 0 ? pts[i - 1] : pts[i];
+    const pCur = pts[i];
+    const pNext = i < pts.length - 1 ? pts[i + 1] : pts[i];
+
+    let d1x = pCur.x - pPrev.x;
+    let d1y = pCur.y - pPrev.y;
+    let l1 = Math.hypot(d1x, d1y);
+    let d2x = pNext.x - pCur.x;
+    let d2y = pNext.y - pCur.y;
+    let l2 = Math.hypot(d2x, d2y);
+
+    if (l1 < 1e-6 && l2 < 1e-6) continue;
+    if (l1 < 1e-6) {
+      d1x = d2x;
+      d1y = d2y;
+      l1 = l2;
+    }
+    if (l2 < 1e-6) {
+      d2x = d1x;
+      d2y = d1y;
+      l2 = l1;
+    }
+
+    const n1x = -d1y / l1;
+    const n1y = d1x / l1;
+    const n2x = -d2y / l2;
+    const n2y = d2x / l2;
+
+    let mx = n1x + n2x;
+    let my = n1y + n2y;
+    const mLen = Math.hypot(mx, my);
+    if (mLen < 1e-5) {
+      mx = n2x;
+      my = n2y;
+    } else {
+      mx /= mLen;
+      my /= mLen;
+    }
+    const dot = Math.max(0.42, mx * n2x + my * n2y);
+    const scale = Math.min(2.4, 1 / dot);
+
+    const dLeft = (offsetCenterM + halfWidthM) * scale;
+    const dRight = (offsetCenterM - halfWidthM) * scale;
+    leftRail.push({ x: pCur.x + mx * dLeft, y: pCur.y + my * dLeft });
+    rightRail.push({ x: pCur.x + mx * dRight, y: pCur.y + my * dRight });
+  }
+
+  if (leftRail.length < 2) return [];
+  return [...leftRail, ...rightRail.reverse()];
+}
+
+export function buildDefaultMasterplanSurround(walls: ParametricWallSpec[]): {
+  plots: ParametricPlotSpec[];
+  roads: ParametricRoadSpec[];
+} {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const w of walls) {
+    for (const pt of sampleBulgeArc2D({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 }, w.bulge ?? 0, 1.0)) {
+      minX = Math.min(minX, pt.x);
+      maxX = Math.max(maxX, pt.x);
+      minY = Math.min(minY, pt.y);
+      maxY = Math.max(maxY, pt.y);
+    }
+  }
+  if (!Number.isFinite(minX)) {
+    minX = -18; maxX = 18; minY = -7.2; maxY = 7.2;
+  }
+  const padX = 7.5;
+  const padY = 6.5;
+  const roadMargin = 11.5;
+
+  const plots: ParametricPlotSpec[] = [
+    {
+      id: 'PLT-01',
+      name: '总图建筑用地红线地块',
+      usage: 'parcel',
+      polygon: [
+        { x: Number((minX - padX - 8).toFixed(2)), y: Number((minY - padY - 8).toFixed(2)) },
+        { x: Number((maxX + padX + 8).toFixed(2)), y: Number((minY - padY - 8).toFixed(2)) },
+        { x: Number((maxX + padX + 8).toFixed(2)), y: Number((maxY + padY + 8).toFixed(2)) },
+        { x: Number((minX - padX - 8).toFixed(2)), y: Number((maxY + padY + 8).toFixed(2)) },
+      ],
+      elevationM: -0.36,
+      thicknessM: 0.06,
+    },
+    {
+      id: 'PLT-02',
+      name: '南侧入口硬质集散广场',
+      usage: 'plaza',
+      polygon: [
+        { x: Number((minX - 2).toFixed(2)), y: Number((minY - padY).toFixed(2)) },
+        { x: Number((maxX + 2).toFixed(2)), y: Number((minY - padY).toFixed(2)) },
+        { x: Number((maxX + 2).toFixed(2)), y: Number((minY - 0.8).toFixed(2)) },
+        { x: Number((minX - 2).toFixed(2)), y: Number((minY - 0.8).toFixed(2)) },
+      ],
+      elevationM: -0.28,
+      thicknessM: 0.08,
+    },
+    {
+      id: 'PLT-03',
+      name: '北侧生态景观绿地',
+      usage: 'greenbelt',
+      polygon: [
+        { x: Number((minX - 4).toFixed(2)), y: Number((maxY + 1.0).toFixed(2)) },
+        { x: Number((maxX + 4).toFixed(2)), y: Number((maxY + 1.0).toFixed(2)) },
+        { x: Number((maxX + 4).toFixed(2)), y: Number((maxY + padY).toFixed(2)) },
+        { x: Number((minX - 4).toFixed(2)), y: Number((maxY + padY).toFixed(2)) },
+      ],
+      elevationM: -0.28,
+      thicknessM: 0.1,
+    },
+  ];
+
+  const roads: ParametricRoadSpec[] = [
+    {
+      id: 'RD-01',
+      name: '园区环建筑车行主干道',
+      centerline: [
+        { x: Number((minX - roadMargin).toFixed(2)), y: Number((maxY + roadMargin - 2).toFixed(2)) },
+        { x: Number((minX - roadMargin).toFixed(2)), y: Number((minY - roadMargin).toFixed(2)) },
+        { x: Number((maxX + roadMargin).toFixed(2)), y: Number((minY - roadMargin).toFixed(2)) },
+        { x: Number((maxX + roadMargin).toFixed(2)), y: Number((maxY + roadMargin - 2).toFixed(2)) },
+      ],
+      widthM: 6.0,
+      curbWidthM: 0.35,
+      elevationM: -0.29,
+    },
+  ];
+
+  return { plots, roads };
 }
 
 export function extractParametricConfigFromDrawing(
@@ -774,17 +1105,19 @@ export function extractParametricConfigFromDrawing(
   }));
 
   if (!drawing) {
+    const defaultWalls: ParametricWallSpec[] = [
+      { id: 'W01', name: '南侧外墙', x1: -18, y1: -7.2, x2: 18, y2: -7.2, exterior: true, bulge: 0 },
+      { id: 'W02', name: '东侧外墙', x1: 18, y1: -7.2, x2: 18, y2: 7.2, exterior: true, bulge: 0 },
+      { id: 'W03', name: '北侧外墙', x1: 18, y1: 7.2, x2: -18, y2: 7.2, exterior: true, bulge: 0 },
+      { id: 'W04', name: '西侧外墙', x1: -18, y1: 7.2, x2: -18, y2: -7.2, exterior: true, bulge: 0 },
+    ];
+    const site = buildDefaultMasterplanSurround(defaultWalls);
     return {
       sourceFileName: '默认标准建筑参数',
       unitCalibrated: true,
       wallLayer: 'A-WALL',
       floors,
-      walls: [
-        { id: 'W01', name: '南侧外墙', x1: -18, y1: -7.2, x2: 18, y2: -7.2, exterior: true },
-        { id: 'W02', name: '东侧外墙', x1: 18, y1: -7.2, x2: 18, y2: 7.2, exterior: true },
-        { id: 'W03', name: '北侧外墙', x1: 18, y1: 7.2, x2: -18, y2: 7.2, exterior: true },
-        { id: 'W04', name: '西侧外墙', x1: -18, y1: 7.2, x2: -18, y2: -7.2, exterior: true },
-      ],
+      walls: defaultWalls,
       openings: [
         { id: 'D01', kind: 'door', wallId: 'W01', offsetM: 16.8, widthM: 2.4, heightM: 2.4, sillM: 0 },
         { id: 'N01', kind: 'window', wallId: 'W01', offsetM: 4.0, widthM: 3.6, heightM: 1.6, sillM: 0.9 },
@@ -792,9 +1125,15 @@ export function extractParametricConfigFromDrawing(
       ],
       devices: [],
       facadeStyle: 'curtain_wall',
+      roofType: 'flat',
+      roofPitchDeg: 22,
+      roofOverhangM: 0.6,
       parapetHeightM: 0.65,
       includePodium: true,
       includeEntrance: true,
+      siteEnabled: false,
+      plots: site.plots,
+      roads: site.roads,
     };
   }
 
@@ -803,38 +1142,125 @@ export function extractParametricConfigFromDrawing(
   const cy = ((drawing.extents.minY + drawing.extents.maxY) / 2) * scale;
 
   const wallLayer = drawing.layers.find((l) => /WALL/i.test(l.name))?.name ?? drawing.layers[0]?.name ?? '0';
+  const curtainLayers = new Set(
+    drawing.layers.filter((l) => /CURTAIN|GLAZ|FACADE|幕墙/i.test(l.name)).map((l) => l.name)
+  );
+  const roadLayers = new Set(
+    drawing.layers.filter((l) => /ROAD|STREET|LANE|DRIVE|道路|车行/i.test(l.name)).map((l) => l.name)
+  );
+  const plotLayers = new Set(
+    drawing.layers.filter((l) => /PLOT|SITE|PARCEL|LAND|GREEN|PLAZA|REDLINE|地块|红线|绿地|广场/i.test(l.name)).map((l) => l.name)
+  );
+
   const walls: ParametricWallSpec[] = [];
+  const roads: ParametricRoadSpec[] = [];
+  const plots: ParametricPlotSpec[] = [];
   let wSeq = 1;
+  let rSeq = 1;
+  let pSeq = 1;
 
   for (const e of drawing.entities) {
-    if (e.layer !== wallLayer || !e.vertices || e.vertices.length < 2) continue;
-    if (e.type === 'LINE') {
+    if (!e.vertices || e.vertices.length < 2) continue;
+
+    // 1. Masterplan Roads
+    if (roadLayers.has(e.layer) && (e.type === 'LINE' || e.type === 'LWPOLYLINE' || e.type === 'POLYLINE' || e.type === 'ARC')) {
+      const centerline = e.vertices.map((pt) => ({
+        x: Number((pt.x * scale - cx).toFixed(3)),
+        y: Number((pt.y * scale - cy).toFixed(3)),
+      }));
+      if (polylineLength2D(centerline, false) >= 1.5) {
+        roads.push({
+          id: `RD-${String(rSeq++).padStart(2, '0')}`,
+          name: `总图道路 ${e.handle}`,
+          centerline,
+          widthM: 6.0,
+          curbWidthM: 0.35,
+          elevationM: -0.29,
+          sourceHandle: e.handle,
+        });
+      }
+      continue;
+    }
+
+    // 2. Masterplan Land Plots
+    if (plotLayers.has(e.layer) && (e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.vertices.length >= 3) {
+      const poly = e.vertices.map((pt) => ({
+        x: Number((pt.x * scale - cx).toFixed(3)),
+        y: Number((pt.y * scale - cy).toFixed(3)),
+      }));
+      if (polygonArea2D(poly) >= 2.0) {
+        const usage: ParametricPlotSpec['usage'] = /GREEN|绿/i.test(e.layer)
+          ? 'greenbelt'
+          : /PLAZA|广场/i.test(e.layer)
+            ? 'plaza'
+            : 'parcel';
+        plots.push({
+          id: `PLT-${String(pSeq++).padStart(2, '0')}`,
+          name: `${usage === 'greenbelt' ? '景观绿地' : usage === 'plaza' ? '铺装广场' : '总图地块'} (${e.handle})`,
+          usage,
+          polygon: poly,
+          elevationM: usage === 'parcel' ? -0.35 : -0.28,
+          thicknessM: 0.08,
+          sourceHandle: e.handle,
+        });
+      }
+      continue;
+    }
+
+    // 3. Building Walls & Curved Curtain Walls
+    const isCurtainEnt = curtainLayers.has(e.layer);
+    if (e.layer !== wallLayer && !isCurtainEnt) continue;
+
+    if (e.type === 'ARC') {
+      const v0 = e.vertices[0];
+      const vEnd = e.vertices[e.vertices.length - 1];
+      const rawBulge = typeof e.rawProperties?.bulge === 'number' ? e.rawProperties.bulge : 0.35;
       walls.push({
         id: `W${String(wSeq++).padStart(2, '0')}`,
-        name: `墙段 ${e.handle}`,
+        name: `${isCurtainEnt ? '弧形幕墙' : '弧形外墙'} (${e.handle})`,
+        x1: Number((v0.x * scale - cx).toFixed(3)),
+        y1: Number((v0.y * scale - cy).toFixed(3)),
+        x2: Number((vEnd.x * scale - cx).toFixed(3)),
+        y2: Number((vEnd.y * scale - cy).toFixed(3)),
+        exterior: true,
+        bulge: rawBulge,
+        isCurtain: isCurtainEnt,
+        sourceHandle: e.handle,
+      });
+    } else if (e.type === 'LINE') {
+      walls.push({
+        id: `W${String(wSeq++).padStart(2, '0')}`,
+        name: `${isCurtainEnt ? '幕墙段' : '墙段'} ${e.handle}`,
         x1: Number((e.vertices[0].x * scale - cx).toFixed(3)),
         y1: Number((e.vertices[0].y * scale - cy).toFixed(3)),
         x2: Number((e.vertices[1].x * scale - cx).toFixed(3)),
         y2: Number((e.vertices[1].y * scale - cy).toFixed(3)),
-        exterior: false,
+        exterior: isCurtainEnt,
+        bulge: 0,
+        isCurtain: isCurtainEnt,
         sourceHandle: e.handle,
       });
     } else if (e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') {
-      // Take the outer perimeter loop (skip inner offset double-line loop if close)
-      if (walls.filter((w) => w.exterior).length >= 4) continue;
+      if (!isCurtainEnt && walls.filter((w) => w.exterior && !w.isCurtain).length >= 4) continue;
       const pts = e.vertices;
       const count = e.closed ? pts.length : pts.length - 1;
       for (let i = 0; i < count; i++) {
         const a = pts[i];
         const b = pts[(i + 1) % pts.length];
+        const segBulge =
+          typeof e.rawProperties?.[`bulge_${i}`] === 'number'
+            ? Number(e.rawProperties[`bulge_${i}`])
+            : 0;
         walls.push({
           id: `W${String(wSeq++).padStart(2, '0')}`,
-          name: `外墙段 ${i + 1} (${e.handle})`,
+          name: `${isCurtainEnt ? '幕墙段' : '外墙段'} ${i + 1} (${e.handle})`,
           x1: Number((a.x * scale - cx).toFixed(3)),
           y1: Number((a.y * scale - cy).toFixed(3)),
           x2: Number((b.x * scale - cx).toFixed(3)),
           y2: Number((b.y * scale - cy).toFixed(3)),
           exterior: true,
+          bulge: segBulge,
+          isCurtain: isCurtainEnt,
           sourceHandle: e.handle,
         });
       }
@@ -851,6 +1277,7 @@ export function extractParametricConfigFromDrawing(
         x2: Number((p.points[1].x * scale - cx).toFixed(3)),
         y2: Number((p.points[1].y * scale - cy).toFixed(3)),
         exterior: true,
+        bulge: 0,
       });
     }
   }
@@ -874,13 +1301,48 @@ export function extractParametricConfigFromDrawing(
       };
     });
 
-  const firstExtWall = walls.find((w) => w.exterior) ?? walls[0];
-  const openings: ParametricOpeningSpec[] = firstExtWall
-    ? [
-        { id: 'D01', kind: 'door', wallId: firstExtWall.id, offsetM: 2.0, widthM: 2.2, heightM: 2.3, sillM: 0 },
-        { id: 'N01', kind: 'window', wallId: firstExtWall.id, offsetM: 6.0, widthM: 3.2, heightM: 1.6, sillM: 0.9 },
-      ]
-    : [];
+  const finalWalls: ParametricWallSpec[] = walls.length
+    ? walls
+    : [
+        { id: 'W01', name: '外墙 1', x1: -18, y1: -7.2, x2: 18, y2: -7.2, exterior: true, bulge: 0 },
+        { id: 'W02', name: '外墙 2', x1: 18, y1: -7.2, x2: 18, y2: 7.2, exterior: true, bulge: 0 },
+        { id: 'W03', name: '外墙 3', x1: 18, y1: 7.2, x2: -18, y2: 7.2, exterior: true, bulge: 0 },
+        { id: 'W04', name: '外墙 4', x1: -18, y1: 7.2, x2: -18, y2: -7.2, exterior: true, bulge: 0 },
+      ];
+
+  const firstStraightExtWall =
+    finalWalls.find((w) => w.exterior && !w.isCurtain && Math.abs(w.bulge ?? 0) < 0.05 && wallEffectiveLengthM(w) >= 10) ??
+    finalWalls.find((w) => w.exterior && !w.isCurtain && wallEffectiveLengthM(w) >= 6);
+
+  const openings: ParametricOpeningSpec[] = [];
+  if (firstStraightExtWall) {
+    const wLen = wallEffectiveLengthM(firstStraightExtWall);
+    if (wLen >= 5.0) {
+      openings.push({
+        id: 'D01',
+        kind: 'door',
+        wallId: firstStraightExtWall.id,
+        offsetM: Number(Math.min(2.0, wLen * 0.2).toFixed(2)),
+        widthM: Number(Math.min(2.2, wLen * 0.3).toFixed(2)),
+        heightM: 2.3,
+        sillM: 0,
+      });
+    }
+    if (wLen >= 10.0) {
+      openings.push({
+        id: 'N01',
+        kind: 'window',
+        wallId: firstStraightExtWall.id,
+        offsetM: 6.0,
+        widthM: Number(Math.min(3.2, wLen - 6.5).toFixed(2)),
+        heightM: 1.6,
+        sillM: 0.9,
+      });
+    }
+  }
+
+  const hasExtractedSite = roads.length > 0 || plots.length > 0;
+  const fallbackSite = buildDefaultMasterplanSurround(finalWalls);
 
   return {
     sourceVersionId: drawing.resourceVersionId,
@@ -888,23 +1350,95 @@ export function extractParametricConfigFromDrawing(
     unitCalibrated: drawing.coordinateSystem.calibrated,
     wallLayer,
     floors,
-    walls: walls.length ? walls : [
-      { id: 'W01', name: '外墙 1', x1: -18, y1: -7.2, x2: 18, y2: -7.2, exterior: true },
-      { id: 'W02', name: '外墙 2', x1: 18, y1: -7.2, x2: 18, y2: 7.2, exterior: true },
-      { id: 'W03', name: '外墙 3', x1: 18, y1: 7.2, x2: -18, y2: 7.2, exterior: true },
-      { id: 'W04', name: '外墙 4', x1: -18, y1: 7.2, x2: -18, y2: -7.2, exterior: true },
-    ],
+    walls: finalWalls,
     openings,
     devices,
     facadeStyle: 'curtain_wall',
+    roofType: 'flat',
+    roofPitchDeg: 22,
+    roofOverhangM: 0.6,
     parapetHeightM: 0.65,
     includePodium: true,
     includeEntrance: true,
+    siteEnabled: hasExtractedSite,
+    plots: plots.length > 0 ? plots : fallbackSite.plots,
+    roads: roads.length > 0 ? roads : fallbackSite.roads,
   };
 }
 
 /**
+ * Extrudes a 3D planar polygon along a thickness normal vector [-thick/2, +thick/2] into a watertight BufferGeometry.
+ */
+function buildThickClippedPolygonGeometry(poly: Vec3Plain[], normalXZ: { x: number; z: number }, thicknessM: number): THREE.BufferGeometry | null {
+  if (poly.length < 3 || thicknessM < 0.01) return null;
+  const halfT = thicknessM / 2;
+  const ox = normalXZ.x * halfT;
+  const oz = normalXZ.z * halfT;
+
+  const front = poly.map((p) => ({ x: p.x + ox, y: p.y, z: p.z + oz }));
+  const back = poly.map((p) => ({ x: p.x - ox, y: p.y, z: p.z - oz }));
+
+  const positions: number[] = [];
+  const pushTri = (a: Vec3Plain, b: Vec3Plain, c: Vec3Plain) => {
+    const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+    const area2 = Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+    if (area2 < 1e-7) return;
+    positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+  };
+
+  // Fan triangulation of convex clipped polygon (Sutherland-Hodgman on convex quad produces convex polygon)
+  for (let i = 1; i + 1 < poly.length; i++) {
+    pushTri(front[0], front[i], front[i + 1]);
+    pushTri(back[0], back[i + 1], back[i]);
+  }
+  for (let i = 0; i < poly.length; i++) {
+    const j = (i + 1) % poly.length;
+    pushTri(front[i], back[i], back[j]);
+    pushTri(front[i], back[j], front[j]);
+  }
+
+  if (positions.length === 0) return null;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+/**
+ * Extrudes a 2D plan polygon (CAD XY in meters -> Three.js X, -Y in XZ plane) along Y [baseY, baseY + heightM].
+ */
+function buildHorizontalExtrudedPolygonMesh(
+  name: string,
+  poly2D: CadPoint2D[],
+  baseY: number,
+  heightM: number,
+  material: THREE.Material
+): THREE.Mesh | null {
+  if (!poly2D || poly2D.length < 3 || heightM < 0.005 || polygonArea2D(poly2D) < 0.02) return null;
+  const shape = new THREE.Shape();
+  // Map CAD (x, y) to Shape (x, y); after rotateX(-PI/2), Shape (x, y, z_extrude) -> World (x, z_extrude, -y)!
+  shape.moveTo(poly2D[0].x, poly2D[0].y);
+  for (let i = 1; i < poly2D.length; i++) {
+    shape.lineTo(poly2D[i].x, poly2D[i].y);
+  }
+  shape.closePath();
+
+  const geom = new THREE.ExtrudeGeometry(shape, { depth: heightM, bevelEnabled: false, steps: 1 });
+  geom.rotateX(-Math.PI / 2);
+  geom.translate(0, baseY, 0);
+  geom.computeVertexNormals();
+  const mesh = new THREE.Mesh(geom, material);
+  mesh.name = name;
+  return mesh;
+}
+
+/**
  * Builds a clean-room Three.js Y-up scene (glTF standard Y-up, local meters) from ParametricBuildingConfig.
+ * Supports:
+ * - Multi-storey straight & curved walls + curved mullioned glass curtain walls
+ * - Flat parapet roofs AND boolean plane-clipped Gable / Hip / Shed sloped roofs
+ * - Masterplan land parcels, plazas, greenbelts, and mitered carriageways with raised curbs
  */
 export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THREE.Scene {
   const scene = new THREE.Scene();
@@ -913,16 +1447,26 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
   const matConcrete = new THREE.MeshStandardMaterial({ name: 'Concrete', color: 0xb7c4ce, roughness: 0.85, metalness: 0.05 });
   const matWallExt = new THREE.MeshStandardMaterial({ name: 'ExteriorWall', color: 0xcbd5df, roughness: 0.72, metalness: 0.08 });
   const matWallInt = new THREE.MeshStandardMaterial({ name: 'InteriorWall', color: 0xe2e8f0, roughness: 0.8, metalness: 0.04 });
-  const matGlass = new THREE.MeshStandardMaterial({ name: 'CurtainGlass', color: 0x5b95be, roughness: 0.2, metalness: 0.35, transparent: true, opacity: 0.75 });
+  const matGlass = new THREE.MeshStandardMaterial({ name: 'CurtainGlass', color: 0x5b95be, roughness: 0.2, metalness: 0.35, transparent: true, opacity: 0.76 });
+  const matMullion = new THREE.MeshStandardMaterial({ name: 'CurtainMullion', color: 0x3b4d5e, roughness: 0.4, metalness: 0.65 });
   const matDoor = new THREE.MeshStandardMaterial({ name: 'DoorLeaf', color: 0x94795d, roughness: 0.6, metalness: 0.1 });
   const matDevice = new THREE.MeshStandardMaterial({ name: 'Equipment', color: 0xd99b43, roughness: 0.45, metalness: 0.3 });
+  const matRoofTile = new THREE.MeshStandardMaterial({ name: 'SlopedRoof', color: 0x53687e, roughness: 0.65, metalness: 0.15, side: THREE.DoubleSide });
+  const matRoadAsphalt = new THREE.MeshStandardMaterial({ name: 'RoadAsphalt', color: 0x39424c, roughness: 0.9, metalness: 0.05 });
+  const matRoadCurb = new THREE.MeshStandardMaterial({ name: 'RoadCurb', color: 0x9aa6b2, roughness: 0.8, metalness: 0.05 });
+  const matPlotParcel = new THREE.MeshStandardMaterial({ name: 'SiteParcel', color: 0xd8dee4, roughness: 0.92, metalness: 0.02 });
+  const matPlotGreen = new THREE.MeshStandardMaterial({ name: 'SiteGreenbelt', color: 0x6ea075, roughness: 0.88, metalness: 0.02 });
+  const matPlotPlaza = new THREE.MeshStandardMaterial({ name: 'SitePlaza', color: 0xc5beb3, roughness: 0.82, metalness: 0.04 });
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const w of cfg.walls) {
-    minX = Math.min(minX, w.x1, w.x2);
-    maxX = Math.max(maxX, w.x1, w.x2);
-    minY = Math.min(minY, w.y1, w.y2);
-    maxY = Math.max(maxY, w.y1, w.y2);
+    const arcPts = sampleBulgeArc2D({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 }, w.bulge ?? 0, 0.8);
+    for (const pt of arcPts) {
+      minX = Math.min(minX, pt.x);
+      maxX = Math.max(maxX, pt.x);
+      minY = Math.min(minY, pt.y);
+      maxY = Math.max(maxY, pt.y);
+    }
   }
   if (!Number.isFinite(minX)) {
     minX = -18; maxX = 18; minY = -7.2; maxY = 7.2;
@@ -931,6 +1475,8 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
   const spanZ = Math.max(2, maxY - minY);
   const centerX = (minX + maxX) / 2;
   const centerZ = -(minY + maxY) / 2;
+  const worldMinZ = -maxY;
+  const worldMaxZ = -minY;
 
   const addWallSegmentBox = (
     parent: THREE.Group,
@@ -957,6 +1503,71 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
     parent.add(mesh);
   };
 
+  const addCurvedOrCurtainWall = (
+    parent: THREE.Group,
+    floorId: string,
+    w: ParametricWallSpec,
+    wallBaseY: number,
+    wallHeightM: number,
+    wallThicknessM: number
+  ) => {
+    const pts = sampleBulgeArc2D({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 }, w.bulge ?? 0, 0.65);
+    if (pts.length < 2) return;
+    const isGlassCurtain = Boolean(w.isCurtain) || (w.exterior && cfg.facadeStyle === 'curtain_wall' && Math.abs(w.bulge ?? 0) > 1e-3);
+
+    if (isGlassCurtain) {
+      const mullionW = 0.065;
+      const mullionD = Math.max(0.12, wallThicknessM * 0.6);
+      let accLen = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const segLen = distance2D(a, b);
+        if (segLen < 0.02) continue;
+        // Curved glass panel
+        addWallSegmentBox(parent, `${floorId}_${w.id}_CurtainGlass_${i + 1}`, a.x, a.y, b.x, b.y, wallBaseY + 0.06, Math.max(0.2, wallHeightM - 0.12), 0.04, matGlass);
+        // Bottom & top aluminum transoms
+        addWallSegmentBox(parent, `${floorId}_${w.id}_TransomBot_${i + 1}`, a.x, a.y, b.x, b.y, wallBaseY, 0.06, mullionD, matMullion);
+        addWallSegmentBox(parent, `${floorId}_${w.id}_TransomTop_${i + 1}`, a.x, a.y, b.x, b.y, wallBaseY + wallHeightM - 0.06, 0.06, mullionD, matMullion);
+        if (wallHeightM >= 2.2) {
+          addWallSegmentBox(parent, `${floorId}_${w.id}_TransomMid_${i + 1}`, a.x, a.y, b.x, b.y, wallBaseY + 0.95, 0.05, mullionD * 0.9, matMullion);
+        }
+        // Vertical mullions every ~1.2m or at start/end posts
+        if (i === 0 || accLen >= 1.15) {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(mullionW, wallHeightM, mullionD), matMullion);
+          post.name = `${floorId}_${w.id}_Mullion_${i}`;
+          const angle = Math.atan2(-(b.y - a.y), b.x - a.x);
+          post.position.set(a.x, wallBaseY + wallHeightM / 2, -a.y);
+          post.rotation.y = -angle;
+          parent.add(post);
+          accLen = 0;
+        }
+        accLen += segLen;
+      }
+      const last = pts[pts.length - 1];
+      const prev = pts[pts.length - 2];
+      const endPost = new THREE.Mesh(new THREE.BoxGeometry(mullionW, wallHeightM, mullionD), matMullion);
+      endPost.name = `${floorId}_${w.id}_Mullion_End`;
+      endPost.position.set(last.x, wallBaseY + wallHeightM / 2, -last.y);
+      endPost.rotation.y = -Math.atan2(-(last.y - prev.y), last.x - prev.x);
+      parent.add(endPost);
+      return;
+    }
+
+    // Solid curved wall extruded cleanly as a smooth mitered ribbon
+    const ribbon = buildPolylineRibbonPolygon2D(pts, wallThicknessM / 2);
+    const curvedMesh = buildHorizontalExtrudedPolygonMesh(
+      `${floorId}_${w.id}_CurvedWall`,
+      ribbon,
+      wallBaseY,
+      wallHeightM,
+      w.exterior ? matWallExt : matWallInt
+    );
+    if (curvedMesh) {
+      parent.add(curvedMesh);
+    }
+  };
+
   let elevY = 0;
   for (const floor of cfg.floors) {
     if (!floor.visible) {
@@ -966,7 +1577,7 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
     const floorGroup = new THREE.Group();
     floorGroup.name = `${floor.id}_${floor.name}`;
 
-    // Slab
+    // Slab (if curved exterior walls exist, extend slab bounding footprint cleanly)
     const slabMesh = new THREE.Mesh(new THREE.BoxGeometry(spanX, floor.slabThicknessM, spanZ), matConcrete);
     slabMesh.name = `${floor.id}_Slab`;
     slabMesh.position.set(centerX, elevY + floor.slabThicknessM / 2, centerZ);
@@ -974,18 +1585,24 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
 
     const wallBaseY = elevY + floor.slabThicknessM;
     for (const w of cfg.walls) {
+      const hasArc = Math.abs(w.bulge ?? 0) > 1e-3;
+      if (hasArc || w.isCurtain) {
+        addCurvedOrCurtainWall(floorGroup, floor.id, w, wallBaseY, floor.wallHeightM, floor.wallThicknessM);
+        continue;
+      }
+
       const totalLen = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
       if (totalLen < 0.05) continue;
       const ux = (w.x2 - w.x1) / totalLen;
       const uy = (w.y2 - w.y1) / totalLen;
       const wallOpenings = cfg.openings
-        .filter((o) => o.wallId === w.id && o.offsetM >= 0 && o.offsetM + o.widthM <= totalLen)
+        .filter((o) => o.wallId === w.id && o.offsetM >= 0 && o.offsetM + o.widthM <= totalLen + 1e-3)
         .sort((a, b) => a.offsetM - b.offsetM);
 
       const mat = w.exterior ? matWallExt : matWallInt;
       let cursor = 0;
       for (const op of wallOpenings) {
-        if (op.offsetM > cursor) {
+        if (op.offsetM > cursor + 0.02) {
           addWallSegmentBox(
             floorGroup,
             `${floor.id}_${w.id}_Seg`,
@@ -1036,13 +1653,13 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
           w.x1 + ux * (op.offsetM + op.widthM),
           w.y1 + uy * (op.offsetM + op.widthM),
           wallBaseY + op.sillM,
-          op.heightM,
+          Math.min(op.heightM, Math.max(0.2, floor.wallHeightM - op.sillM)),
           0.07,
           op.kind === 'window' ? matGlass : matDoor
         );
-        cursor = op.offsetM + op.widthM;
+        cursor = Math.max(cursor, op.offsetM + op.widthM);
       }
-      if (cursor < totalLen) {
+      if (cursor + 0.02 < totalLen) {
         addWallSegmentBox(
           floorGroup,
           `${floor.id}_${w.id}`,
@@ -1058,7 +1675,8 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
       }
     }
 
-    if (cfg.facadeStyle !== 'concrete') {
+    const hasDedicatedCurtain = cfg.walls.some((w) => w.isCurtain || Math.abs(w.bulge ?? 0) > 1e-3);
+    if (cfg.facadeStyle !== 'concrete' && !hasDedicatedCurtain) {
       const stripH = Math.max(0.4, floor.wallHeightM - 1.1);
       for (const zSide of [centerZ - spanZ / 2 - 0.06, centerZ + spanZ / 2 + 0.06]) {
         const panel = new THREE.Mesh(new THREE.BoxGeometry(spanX * 0.96, stripH, 0.05), matGlass);
@@ -1079,19 +1697,176 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
     elevY += floor.heightM;
   }
 
-  // Roof + parapet
+  // Roof + Boolean Plane-Clipped Gable Walls + Podium
   const roofGroup = new THREE.Group();
   roofGroup.name = 'RF_RoofAndPodium';
-  const roofSlab = new THREE.Mesh(new THREE.BoxGeometry(spanX + 0.4, 0.24, spanZ + 0.4), matConcrete);
-  roofSlab.name = 'Roof_Slab';
-  roofSlab.position.set(centerX, elevY + 0.12, centerZ);
-  roofGroup.add(roofSlab);
+  const roofType: ParametricRoofType = cfg.roofType ?? 'flat';
+  const pitchDeg = Math.max(5, Math.min(50, cfg.roofPitchDeg ?? 22));
+  const overhang = Math.max(0.1, Math.min(2.5, cfg.roofOverhangM ?? 0.6));
 
-  if (cfg.parapetHeightM > 0.05) {
-    addWallSegmentBox(roofGroup, 'Parapet_S', minX, minY, maxX, minY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
-    addWallSegmentBox(roofGroup, 'Parapet_N', minX, maxY, maxX, maxY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
-    addWallSegmentBox(roofGroup, 'Parapet_W', minX, minY, minX, maxY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
-    addWallSegmentBox(roofGroup, 'Parapet_E', maxX, minY, maxX, maxY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
+  if (roofType === 'flat' || (cfg.roofPitchDeg ?? 22) <= 0.5) {
+    const roofSlab = new THREE.Mesh(new THREE.BoxGeometry(spanX + 0.4, 0.24, spanZ + 0.4), matConcrete);
+    roofSlab.name = 'Roof_Slab';
+    roofSlab.position.set(centerX, elevY + 0.12, centerZ);
+    roofGroup.add(roofSlab);
+
+    if (cfg.parapetHeightM > 0.05) {
+      addWallSegmentBox(roofGroup, 'Parapet_S', minX, minY, maxX, minY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
+      addWallSegmentBox(roofGroup, 'Parapet_N', minX, maxY, maxX, maxY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
+      addWallSegmentBox(roofGroup, 'Parapet_W', minX, minY, minX, maxY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
+      addWallSegmentBox(roofGroup, 'Parapet_E', maxX, minY, maxX, maxY, elevY + 0.24, cfg.parapetHeightM, 0.18, matWallExt);
+    }
+  } else {
+    // Ceiling tie slab
+    const atticSlab = new THREE.Mesh(new THREE.BoxGeometry(spanX + 0.1, 0.18, spanZ + 0.1), matConcrete);
+    atticSlab.name = 'Roof_AtticSlab';
+    atticSlab.position.set(centerX, elevY + 0.09, centerZ);
+    roofGroup.add(atticSlab);
+
+    const eaveY = elevY + 0.18;
+    const tanA = Math.tan((pitchDeg * Math.PI) / 180);
+    const roofPlanes: Array<{ n: Vec3Plain; d: number }> = [];
+    let maxRidgeDelta = 0;
+
+    if (roofType === 'gable') {
+      maxRidgeDelta = (spanZ / 2) * tanA;
+      // Plane 1 (North half z <= centerZ): y - tanA * z - (eaveY - tanA * worldMinZ) <= 0
+      roofPlanes.push({ n: { x: 0, y: 1, z: -tanA }, d: -(eaveY - tanA * worldMinZ) });
+      // Plane 2 (South half z >= centerZ): y + tanA * z - (eaveY + tanA * worldMaxZ) <= 0
+      roofPlanes.push({ n: { x: 0, y: 1, z: tanA }, d: -(eaveY + tanA * worldMaxZ) });
+
+      // Sloped roof deck slabs with eave overhang
+      const halfSpanOver = spanZ / 2 + overhang;
+      const slopeLen = halfSpanOver / Math.cos((pitchDeg * Math.PI) / 180);
+      const pitchRad = (pitchDeg * Math.PI) / 180;
+      const deckThick = 0.16;
+      const ridgeY = eaveY + maxRidgeDelta;
+
+      const northDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, deckThick, slopeLen), matRoofTile);
+      northDeck.name = 'Roof_GableSlope_North';
+      northDeck.position.set(centerX, ridgeY - (halfSpanOver * tanA) / 2 + deckThick / 2, centerZ - halfSpanOver / 2);
+      northDeck.rotation.x = pitchRad;
+      roofGroup.add(northDeck);
+
+      const southDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, deckThick, slopeLen), matRoofTile);
+      southDeck.name = 'Roof_GableSlope_South';
+      southDeck.position.set(centerX, ridgeY - (halfSpanOver * tanA) / 2 + deckThick / 2, centerZ + halfSpanOver / 2);
+      southDeck.rotation.x = -pitchRad;
+      roofGroup.add(southDeck);
+
+      const ridgeCap = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2 + 0.08, 0.22, 0.28), matMullion);
+      ridgeCap.name = 'Roof_RidgeCap';
+      ridgeCap.position.set(centerX, ridgeY + 0.1, centerZ);
+      roofGroup.add(ridgeCap);
+    } else if (roofType === 'shed') {
+      maxRidgeDelta = spanZ * tanA;
+      // Single mono-pitch roof plane rising from worldMaxZ (south eave) toward worldMinZ (north high eave)
+      roofPlanes.push({ n: { x: 0, y: 1, z: tanA }, d: -(eaveY + tanA * worldMaxZ) });
+
+      const fullSpanOver = spanZ + overhang * 2;
+      const slopeLen = fullSpanOver / Math.cos((pitchDeg * Math.PI) / 180);
+      const pitchRad = (pitchDeg * Math.PI) / 180;
+      const shedDeck = new THREE.Mesh(new THREE.BoxGeometry(spanX + overhang * 2, 0.18, slopeLen), matRoofTile);
+      shedDeck.name = 'Roof_ShedSlope';
+      shedDeck.position.set(centerX, eaveY + maxRidgeDelta / 2 + 0.12, centerZ);
+      shedDeck.rotation.x = -pitchRad;
+      roofGroup.add(shedDeck);
+    } else {
+      // 'hip' (4-way pitched hip roof)
+      const shortHalf = Math.min(spanX, spanZ) / 2;
+      maxRidgeDelta = shortHalf * tanA;
+      roofPlanes.push(
+        { n: { x: 0, y: 1, z: -tanA }, d: -(eaveY - tanA * worldMinZ) },
+        { n: { x: 0, y: 1, z: tanA }, d: -(eaveY + tanA * worldMaxZ) },
+        { n: { x: -tanA, y: 1, z: 0 }, d: -(eaveY - tanA * minX) },
+        { n: { x: tanA, y: 1, z: 0 }, d: -(eaveY + tanA * maxX) }
+      );
+
+      // Exact hip roof outer vertices with overhang
+      const oxMin = minX - overhang, oxMax = maxX + overhang;
+      const ozMin = worldMinZ - overhang, ozMax = worldMaxZ + overhang;
+      const eaveLowY = eaveY - overhang * tanA;
+      const ridgeY = eaveY + maxRidgeDelta;
+      const positions: number[] = [];
+      const addFace = (pts: Vec3Plain[]) => {
+        for (let i = 1; i + 1 < pts.length; i++) {
+          positions.push(
+            pts[0].x, pts[0].y, pts[0].z,
+            pts[i].x, pts[i].y, pts[i].z,
+            pts[i + 1].x, pts[i + 1].y, pts[i + 1].z
+          );
+        }
+      };
+
+      const cNW = { x: oxMin, y: eaveLowY, z: ozMin };
+      const cNE = { x: oxMax, y: eaveLowY, z: ozMin };
+      const cSE = { x: oxMax, y: eaveLowY, z: ozMax };
+      const cSW = { x: oxMin, y: eaveLowY, z: ozMax };
+
+      if (spanX >= spanZ) {
+        const rxMin = minX + spanZ / 2;
+        const rxMax = maxX - spanZ / 2;
+        const rW = { x: rxMin, y: ridgeY, z: centerZ };
+        const rE = { x: rxMax, y: ridgeY, z: centerZ };
+        addFace([cNW, rW, rE, cNE]); // North trapezoid
+        addFace([cSE, rE, rW, cSW]); // South trapezoid
+        addFace([cSW, rW, cNW]);     // West hip triangle
+        addFace([cNE, rE, cSE]);     // East hip triangle
+      } else {
+        const rzMin = worldMinZ + spanX / 2;
+        const rzMax = worldMaxZ - spanX / 2;
+        const rN = { x: centerX, y: ridgeY, z: rzMin };
+        const rS = { x: centerX, y: ridgeY, z: rzMax };
+        addFace([cNW, rN, cNE]);
+        addFace([cSE, rS, cSW]);
+        addFace([cSW, rS, rN, cNW]);
+        addFace([cNE, rN, rS, cSE]);
+      }
+      const hipGeom = new THREE.BufferGeometry();
+      hipGeom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      hipGeom.computeVertexNormals();
+      const hipMesh = new THREE.Mesh(hipGeom, matRoofTile);
+      hipMesh.name = 'Roof_HipDeck';
+      roofGroup.add(hipMesh);
+    }
+
+    // Boolean half-space clip every exterior/gable wall upward extension against the roof planes!
+    const topThick = cfg.floors[cfg.floors.length - 1]?.wallThicknessM ?? 0.24;
+    const upperCapY = eaveY + maxRidgeDelta + 0.5;
+    for (const w of cfg.walls) {
+      if (!w.exterior) continue;
+      const segPts = sampleBulgeArc2D({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 }, w.bulge ?? 0, 0.8);
+      for (let s = 0; s < segPts.length - 1; s++) {
+        const a = segPts[s];
+        const b = segPts[s + 1];
+        const segLen = distance2D(a, b);
+        if (segLen < 0.05) continue;
+        const az = -a.y;
+        const bz = -b.y;
+        let poly: Vec3Plain[] = [
+          { x: a.x, y: eaveY, z: az },
+          { x: b.x, y: eaveY, z: bz },
+          { x: b.x, y: upperCapY, z: bz },
+          { x: a.x, y: upperCapY, z: az },
+        ];
+        for (const pl of roofPlanes) {
+          poly = clipPolygonByPlane3D(poly, pl.n, pl.d);
+          if (poly.length < 3) break;
+        }
+        if (poly.length >= 3) {
+          const dx = b.x - a.x;
+          const dz = bz - az;
+          const dLen = Math.hypot(dx, dz) || 1;
+          const normalXZ = { x: -dz / dLen, z: dx / dLen };
+          const gableGeom = buildThickClippedPolygonGeometry(poly, normalXZ, topThick);
+          if (gableGeom) {
+            const gableMesh = new THREE.Mesh(gableGeom, w.isCurtain ? matGlass : matWallExt);
+            gableMesh.name = `GableWall_Clipped_${w.id}_${s + 1}`;
+            roofGroup.add(gableMesh);
+          }
+        }
+      }
+    }
   }
 
   if (cfg.includePodium) {
@@ -1109,8 +1884,526 @@ export function buildParametricBuildingScene(cfg: ParametricBuildingConfig): THR
   }
 
   scene.add(roofGroup);
+
+  // Masterplan Site Plots & Roads
+  if (cfg.siteEnabled) {
+    const siteGroup = new THREE.Group();
+    siteGroup.name = 'SITE_MasterplanRoadsAndPlots';
+
+    for (const plt of cfg.plots ?? []) {
+      const mat =
+        plt.usage === 'greenbelt'
+          ? matPlotGreen
+          : plt.usage === 'plaza'
+            ? matPlotPlaza
+            : matPlotParcel;
+      const mesh = buildHorizontalExtrudedPolygonMesh(
+        `Plot_${plt.id}_${plt.usage}`,
+        plt.polygon,
+        plt.elevationM,
+        Math.max(0.04, plt.thicknessM),
+        mat
+      );
+      if (mesh) siteGroup.add(mesh);
+    }
+
+    for (const rd of cfg.roads ?? []) {
+      const halfW = Math.max(1.0, rd.widthM / 2);
+      const roadPoly = buildPolylineRibbonPolygon2D(rd.centerline, halfW, 0);
+      const roadMesh = buildHorizontalExtrudedPolygonMesh(
+        `Road_${rd.id}_Carriageway`,
+        roadPoly,
+        rd.elevationM,
+        0.1,
+        matRoadAsphalt
+      );
+      if (roadMesh) siteGroup.add(roadMesh);
+
+      const curbW = Math.max(0.15, rd.curbWidthM || 0.3);
+      for (const side of [-1, 1] as const) {
+        const curbPoly = buildPolylineRibbonPolygon2D(
+          rd.centerline,
+          curbW / 2,
+          side * (halfW + curbW / 2)
+        );
+        const curbMesh = buildHorizontalExtrudedPolygonMesh(
+          `Road_${rd.id}_Curb_${side > 0 ? 'L' : 'R'}`,
+          curbPoly,
+          rd.elevationM,
+          0.18,
+          matRoadCurb
+        );
+        if (curbMesh) siteGroup.add(curbMesh);
+      }
+    }
+
+    if (siteGroup.children.length > 0) {
+      scene.add(siteGroup);
+    }
+  }
+
   scene.updateMatrixWorld(true);
   return scene;
+}
+
+/**
+ * Deterministic 3D Parametric Model Quality Inspector (5-Dimension Engineering Quality Gate).
+ * Ensures generated 3D models (from manual config or AI planning) are physically sane, closed, collision-free, and watertight-clean.
+ */
+export function evaluateParametricModelQuality(cfg: ParametricBuildingConfig): ModelQualityReport {
+  const checks: ModelQualityCheckItem[] = [];
+  let score = 100;
+
+  // 1. Scale & Unit Dimension Bounds
+  const visibleFloors = cfg.floors.filter((f) => f.visible);
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const w of cfg.walls) {
+    minX = Math.min(minX, w.x1, w.x2);
+    maxX = Math.max(maxX, w.x1, w.x2);
+    minY = Math.min(minY, w.y1, w.y2);
+    maxY = Math.max(maxY, w.y1, w.y2);
+  }
+  const spanX = Number.isFinite(minX) ? maxX - minX : 0;
+  const spanY = Number.isFinite(minY) ? maxY - minY : 0;
+
+  if (visibleFloors.length === 0) {
+    score -= 45;
+    checks.push({
+      code: 'NO_VISIBLE_FLOOR',
+      category: 'scale_unit',
+      severity: 'error',
+      title: '无可见楼层',
+      detail: '当前模型启用楼层数为 0，无法生成有效建筑主体。',
+      autoFixable: true,
+    });
+  }
+  const badFloorDim = cfg.floors.find(
+    (f) =>
+      f.heightM < 2.2 ||
+      f.heightM > 15 ||
+      f.wallHeightM > f.heightM ||
+      f.wallThicknessM < 0.08 ||
+      f.wallThicknessM > 1.2 ||
+      f.slabThicknessM < 0.06 ||
+      f.slabThicknessM > 0.8
+  );
+  if (badFloorDim || spanX > 800 || spanY > 800) {
+    score -= 30;
+    checks.push({
+      code: 'UNIT_DIMENSION_ANOMALY',
+      category: 'scale_unit',
+      severity: 'error',
+      title: '物理量纲或层高参数超出工程合理区间',
+      detail:
+        spanX > 800 || spanY > 800
+          ? `平面跨度达 ${spanX.toFixed(1)}m × ${spanY.toFixed(1)}m，疑似毫米坐标未折算为米制。`
+          : `楼层 ${badFloorDim?.name} 参数异常 (层高 ${badFloorDim?.heightM}m, 墙高 ${badFloorDim?.wallHeightM}m, 墙厚 ${badFloorDim?.wallThicknessM}m)。`,
+      autoFixable: true,
+    });
+  } else {
+    checks.push({
+      code: 'UNIT_DIMENSION_OK',
+      category: 'scale_unit',
+      severity: 'pass',
+      title: '米制物理量纲与层高板厚合规',
+      detail: `建筑平面跨度 ${spanX.toFixed(2)}m × ${spanY.toFixed(2)}m，${visibleFloors.length} 个启用楼层层高与墙板厚度均处于建筑规范区间。`,
+      autoFixable: false,
+    });
+  }
+
+  // 2. Exterior Wall Perimeter Closure & Degenerate Segments
+  const extWalls = cfg.walls.filter((w) => w.exterior);
+  const endpoints: Array<{ wallId: string; x: number; y: number }> = [];
+  let zeroLenWalls = 0;
+  for (const w of cfg.walls) {
+    if (wallEffectiveLengthM(w) < 0.05) zeroLenWalls++;
+  }
+  for (const w of extWalls) {
+    endpoints.push({ wallId: w.id, x: w.x1, y: w.y1 }, { wallId: w.id, x: w.x2, y: w.y2 });
+  }
+  let connectedEndpoints = 0;
+  for (let i = 0; i < endpoints.length; i++) {
+    const ep = endpoints[i];
+    const hasNeighbor = endpoints.some(
+      (other, j) => i !== j && Math.hypot(ep.x - other.x, ep.y - other.y) <= 0.15
+    );
+    if (hasNeighbor) connectedEndpoints++;
+  }
+  const danglingEndpointCount = endpoints.length - connectedEndpoints;
+  const perimeterClosedRatio = endpoints.length > 0 ? Number((connectedEndpoints / endpoints.length).toFixed(3)) : 0;
+
+  // Approximate enclosed footprint area
+  const footprintAreaSqm = Number((Math.max(0, spanX) * Math.max(0, spanY)).toFixed(2));
+
+  if (danglingEndpointCount > 0 || zeroLenWalls > 0 || extWalls.length < 3) {
+    score -= Math.min(25, danglingEndpointCount * 6 + zeroLenWalls * 5 + (extWalls.length < 3 ? 15 : 0));
+    checks.push({
+      code: 'WALL_CLOSURE_GAP',
+      category: 'wall_closure',
+      severity: 'warning',
+      title: '外墙轮廓存在未闭合端点或退化短墙',
+      detail: `检出 ${danglingEndpointCount} 个悬空墙体端点（闭合率 ${(perimeterClosedRatio * 100).toFixed(0)}%），退化极短墙段 ${zeroLenWalls} 条。`,
+      autoFixable: true,
+    });
+  } else {
+    checks.push({
+      code: 'WALL_CLOSURE_OK',
+      category: 'wall_closure',
+      severity: 'pass',
+      title: '建筑外墙围护结构 100% 闭合',
+      detail: `${extWalls.length} 段外墙端点全部在 ≤0.15m 容差内精确交汇，外包基底面积约 ${footprintAreaSqm} m²。`,
+      autoFixable: false,
+    });
+  }
+
+  // 3. Door & Window Opening Bounds & Overlap Check
+  const minFloorWallH = visibleFloors.reduce((acc, f) => Math.min(acc, f.wallHeightM), 3.2);
+  let validOpenings = 0;
+  let openingIssues = 0;
+  const byWall = new Map<string, ParametricOpeningSpec[]>();
+  for (const op of cfg.openings) {
+    const host = cfg.walls.find((w) => w.id === op.wallId);
+    const hostLen = host ? wallEffectiveLengthM(host) : 0;
+    if (
+      !host ||
+      op.widthM <= 0.1 ||
+      op.heightM <= 0.1 ||
+      op.offsetM < -1e-3 ||
+      op.offsetM + op.widthM > hostLen + 0.02 ||
+      op.sillM < -1e-3 ||
+      op.sillM + op.heightM > minFloorWallH + 0.02
+    ) {
+      openingIssues++;
+    } else {
+      validOpenings++;
+      const arr = byWall.get(op.wallId) ?? [];
+      arr.push(op);
+      byWall.set(op.wallId, arr);
+    }
+  }
+  for (const [, list] of byWall) {
+    const sorted = [...list].sort((a, b) => a.offsetM - b.offsetM);
+    for (let i = 0; i + 1 < sorted.length; i++) {
+      if (sorted[i].offsetM + sorted[i].widthM > sorted[i + 1].offsetM + 0.01) {
+        openingIssues++;
+      }
+    }
+  }
+  const validOpeningRatio =
+    cfg.openings.length > 0 ? Number((Math.max(0, cfg.openings.length - openingIssues) / cfg.openings.length).toFixed(3)) : 1;
+
+  if (openingIssues > 0) {
+    score -= Math.min(18, openingIssues * 6);
+    checks.push({
+      code: 'OPENING_OUT_OF_BOUNDS',
+      category: 'opening_bounds',
+      severity: 'warning',
+      title: '部分门窗洞口越出宿主墙段或互相重叠',
+      detail: `共 ${openingIssues} 处门窗洞口偏移/高度超出宿主墙体有效范围或发生水平碰撞。`,
+      autoFixable: true,
+    });
+  } else {
+    checks.push({
+      code: 'OPENING_BOUNDS_OK',
+      category: 'opening_bounds',
+      severity: 'pass',
+      title: '门窗洞口宿主几何边界校验通过',
+      detail: `${cfg.openings.length} 个门窗构件全部位于宿主墙段净高与净长范围内，无碰撞重叠。`,
+      autoFixable: false,
+    });
+  }
+
+  // 4. Curved Curtain Wall & Sloped Roof Bounds
+  const curvedWallCount = cfg.walls.filter((w) => Math.abs(w.bulge ?? 0) > 1e-3).length;
+  const roofType = cfg.roofType ?? 'flat';
+  const pitch = cfg.roofPitchDeg ?? 22;
+  const extremeBulge = cfg.walls.some((w) => Math.abs(w.bulge ?? 0) > 2.2);
+  if (extremeBulge || (roofType !== 'flat' && (pitch < 4 || pitch > 52))) {
+    score -= 12;
+    checks.push({
+      code: 'ROOF_OR_ARC_EXTREME',
+      category: 'roof_curtain',
+      severity: 'warning',
+      title: '斜屋顶坡角或弧形幕墙曲率超出常规区间',
+      detail: `当前屋顶类型 ${roofType} (坡角 ${pitch}°)，弧形墙段 ${curvedWallCount} 条。建议坡角保持 5°~48°，弧形 bulge 保持 [-1.5, 1.5]。`,
+      autoFixable: true,
+    });
+  } else {
+    checks.push({
+      code: 'ROOF_CURTAIN_OK',
+      category: 'roof_curtain',
+      severity: 'pass',
+      title: '立面幕墙曲率与屋顶布尔裁剪几何正常',
+      detail: `屋顶模式：${roofType}${roofType !== 'flat' ? ` (${pitch}° 坡角半空间布尔裁剪山墙)` : ''}；弧形墙/幕墙段：${curvedWallCount} 条。`,
+      autoFixable: false,
+    });
+  }
+
+  // 5. Real Generated Three.js Scene Mesh & Triangle Integrity Inspection
+  const scene = buildParametricBuildingScene(cfg);
+  let meshCount = 0;
+  let triangleCount = 0;
+  let degenerateTriangleCount = 0;
+  let nanVertexCount = 0;
+  const box = new THREE.Box3();
+
+  scene.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    meshCount++;
+    const geom = obj.geometry as THREE.BufferGeometry;
+    const pos = geom.getAttribute('position');
+    if (!pos) return;
+    box.expandByObject(obj);
+
+    for (let i = 0; i < pos.count; i++) {
+      if (!Number.isFinite(pos.getX(i)) || !Number.isFinite(pos.getY(i)) || !Number.isFinite(pos.getZ(i))) {
+        nanVertexCount++;
+      }
+    }
+
+    const idx = geom.getIndex();
+    const triTotal = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+    triangleCount += triTotal;
+
+    const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+    const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), cr = new THREE.Vector3();
+    for (let t = 0; t < triTotal; t++) {
+      const i0 = idx ? idx.getX(t * 3) : t * 3;
+      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+      if (i2 >= pos.count) continue;
+      vA.fromBufferAttribute(pos, i0);
+      vB.fromBufferAttribute(pos, i1);
+      vC.fromBufferAttribute(pos, i2);
+      e1.subVectors(vB, vA);
+      e2.subVectors(vC, vA);
+      cr.crossVectors(e1, e2);
+      if (cr.lengthSq() < 1e-12) {
+        degenerateTriangleCount++;
+      }
+    }
+  });
+
+  const sizeVec = new THREE.Vector3();
+  if (!box.isEmpty()) box.getSize(sizeVec);
+  const bboxMeters: [number, number, number] = [
+    Number(sizeVec.x.toFixed(2)),
+    Number(sizeVec.y.toFixed(2)),
+    Number(sizeVec.z.toFixed(2)),
+  ];
+
+  if (nanVertexCount > 0 || meshCount === 0 || triangleCount === 0) {
+    score = 0;
+    checks.push({
+      code: 'MESH_CORRUPTED',
+      category: 'mesh_integrity',
+      severity: 'error',
+      title: '三维网格存在非法 NaN 顶点或空几何体（已阻断输出）',
+      detail: `网格数 ${meshCount}，三角面 ${triangleCount}，非法 NaN 顶点 ${nanVertexCount}。`,
+      autoFixable: true,
+    });
+  } else {
+    checks.push({
+      code: 'MESH_INTEGRITY_OK',
+      category: 'mesh_integrity',
+      severity: 'pass',
+      title: '三维网格拓扑与顶点数值检验通过',
+      detail: `实测生成 ${meshCount} 个语义构件网格、${triangleCount} 个有效三角面（0 个 NaN 顶点，退化面 ${degenerateTriangleCount}），三维包络 ${bboxMeters[0]} × ${bboxMeters[1]} × ${bboxMeters[2]} m。`,
+      autoFixable: false,
+    });
+  }
+
+  score = Math.max(0, Math.min(100, Math.round(score)));
+  const hasBlockingError = nanVertexCount > 0 || meshCount === 0 || visibleFloors.length === 0 || spanX > 800 || spanY > 800;
+  const grade: ModelQualityReport['grade'] = hasBlockingError
+    ? 'BLOCKED'
+    : score >= 90
+      ? 'A'
+      : score >= 75
+        ? 'B'
+        : 'C';
+
+  return {
+    score,
+    grade,
+    passed: !hasBlockingError && score >= 75,
+    metrics: {
+      footprintAreaSqm,
+      perimeterClosedRatio,
+      danglingEndpointCount,
+      validOpeningRatio,
+      curvedWallCount,
+      roadCount: cfg.siteEnabled ? (cfg.roads?.length ?? 0) : 0,
+      plotCount: cfg.siteEnabled ? (cfg.plots?.length ?? 0) : 0,
+      meshCount,
+      triangleCount,
+      degenerateTriangleCount,
+      nanVertexCount,
+      bboxMeters,
+    },
+    checks,
+  };
+}
+
+/**
+ * Deterministically repairs common geometric & LLM parameter defects (mm->m scale mismatch, open wall gaps,
+ * out-of-range door/window openings, degenerate walls, extreme roof pitch/arc bulge).
+ */
+export function autoRepairParametricConfig(input: ParametricBuildingConfig): {
+  config: ParametricBuildingConfig;
+  fixesApplied: string[];
+} {
+  const cfg: ParametricBuildingConfig = JSON.parse(JSON.stringify(input)) as ParametricBuildingConfig;
+  const fixes: string[] = [];
+
+  // 1. Ensure at least 1 visible floor & normalize accidental millimeter heights
+  if (cfg.floors.length === 0) {
+    cfg.floors.push({
+      id: 'F01',
+      name: '1F 首层',
+      heightM: 3.6,
+      wallHeightM: 3.2,
+      slabThicknessM: 0.22,
+      wallThicknessM: 0.24,
+      visible: true,
+    });
+    fixes.push('补充缺失默认首层参数');
+  }
+  if (!cfg.floors.some((f) => f.visible)) {
+    cfg.floors[0].visible = true;
+    fixes.push('自动启用首层可见性');
+  }
+  for (const f of cfg.floors) {
+    if (f.heightM >= 100) {
+      f.heightM = Number((f.heightM / 1000).toFixed(2));
+      fixes.push(`将楼层 ${f.id} 毫米层高自动折算为 ${f.heightM} m`);
+    }
+    if (f.wallHeightM >= 100) f.wallHeightM = Number((f.wallHeightM / 1000).toFixed(2));
+    if (f.wallThicknessM >= 10) f.wallThicknessM = Number((f.wallThicknessM / 1000).toFixed(3));
+    if (f.slabThicknessM >= 10) f.slabThicknessM = Number((f.slabThicknessM / 1000).toFixed(3));
+
+    f.heightM = Math.max(2.4, Math.min(12.0, f.heightM));
+    f.slabThicknessM = Math.max(0.1, Math.min(0.6, f.slabThicknessM));
+    f.wallThicknessM = Math.max(0.12, Math.min(0.8, f.wallThicknessM));
+    f.wallHeightM = Math.max(2.0, Math.min(f.heightM - f.slabThicknessM, f.wallHeightM));
+  }
+
+  // 2. Normalize accidental millimeter wall coordinates
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const w of cfg.walls) {
+    minX = Math.min(minX, w.x1, w.x2);
+    maxX = Math.max(maxX, w.x1, w.x2);
+    minY = Math.min(minY, w.y1, w.y2);
+    maxY = Math.max(maxY, w.y1, w.y2);
+  }
+  if (Number.isFinite(minX) && (maxX - minX > 800 || maxY - minY > 800)) {
+    for (const w of cfg.walls) {
+      w.x1 = Number((w.x1 * 0.001).toFixed(3));
+      w.y1 = Number((w.y1 * 0.001).toFixed(3));
+      w.x2 = Number((w.x2 * 0.001).toFixed(3));
+      w.y2 = Number((w.y2 * 0.001).toFixed(3));
+    }
+    fixes.push('检测到毫米级墙体坐标跨度，已自动缩放 0.001 折算为米制');
+  }
+
+  // 3. Remove degenerate zero-length walls & clamp extreme arc bulges
+  const beforeWallCount = cfg.walls.length;
+  cfg.walls = cfg.walls.filter((w) => Math.hypot(w.x2 - w.x1, w.y2 - w.y1) >= 0.05);
+  if (cfg.walls.length < beforeWallCount) {
+    fixes.push(`清理 ${beforeWallCount - cfg.walls.length} 条零长度退化墙段`);
+  }
+  for (const w of cfg.walls) {
+    if (w.bulge !== undefined && Math.abs(w.bulge) > 1.5) {
+      w.bulge = Number((Math.sign(w.bulge) * 1.2).toFixed(3));
+      fixes.push(`收敛墙段 ${w.id} 过大曲率 bulge 至 ${w.bulge}`);
+    }
+  }
+
+  // 4. Snap small exterior wall endpoint gaps (<= 1.2m) to close perimeter
+  for (let i = 0; i < cfg.walls.length; i++) {
+    const wA = cfg.walls[i];
+    if (!wA.exterior) continue;
+    // Check end of wA (x2, y2)
+    const connectedEnd = cfg.walls.some(
+      (wB, j) =>
+        i !== j &&
+        wB.exterior &&
+        (Math.hypot(wA.x2 - wB.x1, wA.y2 - wB.y1) <= 0.05 || Math.hypot(wA.x2 - wB.x2, wA.y2 - wB.y2) <= 0.05)
+    );
+    if (!connectedEnd) {
+      let bestDist = 1.2;
+      let snapTarget: { x: number; y: number } | null = null;
+      for (let j = 0; j < cfg.walls.length; j++) {
+        if (i === j || !cfg.walls[j].exterior) continue;
+        const wB = cfg.walls[j];
+        for (const cand of [
+          { x: wB.x1, y: wB.y1 },
+          { x: wB.x2, y: wB.y2 },
+        ]) {
+          const d = Math.hypot(wA.x2 - cand.x, wA.y2 - cand.y);
+          if (d > 0.05 && d <= bestDist) {
+            bestDist = d;
+            snapTarget = cand;
+          }
+        }
+      }
+      if (snapTarget) {
+        wA.x2 = snapTarget.x;
+        wA.y2 = snapTarget.y;
+        fixes.push(`自动吸附闭合外墙 ${wA.id} 悬空端点 (间隙 ${bestDist.toFixed(2)} m)`);
+      }
+    }
+  }
+
+  // 5. Clamp or drop out-of-bounds / colliding openings
+  const minWallH = cfg.floors.filter((f) => f.visible).reduce((acc, f) => Math.min(acc, f.wallHeightM), 3.2);
+  const repairedOpenings: ParametricOpeningSpec[] = [];
+  const cursorByWall = new Map<string, number>();
+
+  for (const op of [...cfg.openings].sort((a, b) => a.offsetM - b.offsetM)) {
+    const host = cfg.walls.find((w) => w.id === op.wallId);
+    if (!host) {
+      fixes.push(`移除宿主墙不存在的无效洞口 ${op.id}`);
+      continue;
+    }
+    const wLen = wallEffectiveLengthM(host);
+    const minCursor = cursorByWall.get(op.wallId) ?? 0.15;
+    if (wLen - minCursor < 0.5) {
+      fixes.push(`移除超出墙段 ${host.id} 剩余空间的碰撞洞口 ${op.id}`);
+      continue;
+    }
+    const newOffset = Number(Math.max(minCursor, Math.min(op.offsetM, wLen - 0.5)).toFixed(2));
+    const newWidth = Number(Math.max(0.4, Math.min(op.widthM, wLen - newOffset - 0.15)).toFixed(2));
+    const newSill = Number(Math.max(0, Math.min(op.sillM, minWallH - 0.6)).toFixed(2));
+    const newHeight = Number(Math.max(0.5, Math.min(op.heightM, minWallH - newSill - 0.05)).toFixed(2));
+    if (
+      Math.abs(newOffset - op.offsetM) > 0.01 ||
+      Math.abs(newWidth - op.widthM) > 0.01 ||
+      Math.abs(newHeight - op.heightM) > 0.01
+    ) {
+      fixes.push(`自动修正洞口 ${op.id} 几何边界以匹配墙段 ${host.id}`);
+    }
+    repairedOpenings.push({
+      ...op,
+      offsetM: newOffset,
+      widthM: newWidth,
+      sillM: newSill,
+      heightM: newHeight,
+    });
+    cursorByWall.set(op.wallId, newOffset + newWidth + 0.15);
+  }
+  cfg.openings = repairedOpenings;
+
+  // 6. Roof pitch clamp
+  if (cfg.roofType && cfg.roofType !== 'flat') {
+    const p = cfg.roofPitchDeg ?? 22;
+    if (p < 5 || p > 48) {
+      cfg.roofPitchDeg = Math.max(8, Math.min(45, p));
+      fixes.push(`调整斜屋顶坡角至安全区间 ${cfg.roofPitchDeg}°`);
+    }
+  }
+
+  return { config: cfg, fixesApplied: fixes };
 }
 
 /**

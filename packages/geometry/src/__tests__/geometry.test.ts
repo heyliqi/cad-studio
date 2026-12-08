@@ -1,12 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   angleBetweenThreePointsDeg,
+  autoRepairParametricConfig,
+  buildParametricBuildingScene,
+  buildPolylineRibbonPolygon2D,
+  clipPolygonByPlane3D,
   compareDrawings,
   distance2D,
+  evaluateParametricModelQuality,
   exportParametricBuildingGlb,
   extractBusinessObjectsFromDrawing,
   extractParametricConfigFromDrawing,
   polygonArea2D,
+  sampleBulgeArc2D,
 } from '../index';
 import type { Drawing, ExtractionTemplate } from '@cad-studio/contracts';
 import { insUnitsToCoordinateSpec } from '@cad-studio/contracts';
@@ -166,5 +172,125 @@ describe('@cad-studio/geometry deterministic calculations', () => {
     expect(glb.byteLength).toBeGreaterThan(200);
     const magic = new DataView(glb).getUint32(0, true);
     expect(magic).toBe(0x46546c67); // 'glTF'
+  });
+
+  it('samples circular arc bulge (CCW, CW, zero) accurately on unit circle', () => {
+    // Quarter circle CCW from (10, 0) to (0, 10): theta = pi/2, bulge = tan(pi/8) = sqrt(2) - 1
+    const bulgeCCW = Math.SQRT2 - 1;
+    const ptsCCW = sampleBulgeArc2D({ x: 10, y: 0 }, { x: 0, y: 10 }, bulgeCCW, 0.5);
+    expect(ptsCCW.length).toBeGreaterThan(10);
+    for (const p of ptsCCW) {
+      expect(Math.hypot(p.x, p.y)).toBeCloseTo(10, 3);
+    }
+
+    // Quarter circle CW from (0, 10) to (10, 0): bulge = -(sqrt(2) - 1)
+    const ptsCW = sampleBulgeArc2D({ x: 0, y: 10 }, { x: 10, y: 0 }, -bulgeCCW, 0.5);
+    for (const p of ptsCW) {
+      expect(Math.hypot(p.x, p.y)).toBeCloseTo(10, 3);
+    }
+
+    // Zero bulge & degenerate identical endpoints
+    expect(sampleBulgeArc2D({ x: 0, y: 0 }, { x: 5, y: 0 }, 0)).toHaveLength(2);
+    expect(sampleBulgeArc2D({ x: 3, y: 3 }, { x: 3, y: 3 }, 0.5)).toHaveLength(1);
+  });
+
+  it('performs 3D Sutherland-Hodgman half-space boolean clipping for sloped gable walls', () => {
+    // Wall quad at x=10 spanning z in [-6, 6], y in [10, 20]
+    const quad = [
+      { x: 10, y: 10, z: -6 },
+      { x: 10, y: 10, z: 6 },
+      { x: 10, y: 20, z: 6 },
+      { x: 10, y: 20, z: -6 },
+    ];
+    // Clip by two symmetric roof planes rising at 45 deg (tan = 1) from eave y=10 at z=-6 and z=6 to ridge y=16 at z=0
+    // North half: y - z <= 16 -> n=(0,1,-1), d=-16
+    // South half: y + z <= 16 -> n=(0,1,1), d=-16
+    const half1 = clipPolygonByPlane3D(quad, { x: 0, y: 1, z: -1 }, -16);
+    const gableTriangle = clipPolygonByPlane3D(half1, { x: 0, y: 1, z: 1 }, -16);
+    expect(gableTriangle).toHaveLength(3);
+    const maxY = Math.max(...gableTriangle.map((v) => v.y));
+    expect(maxY).toBeCloseTo(16, 4);
+
+    // Completely outside plane -> empty polygon
+    const empty = clipPolygonByPlane3D(quad, { x: 0, y: 1, z: 0 }, -5); // y <= 5
+    expect(empty).toHaveLength(0);
+  });
+
+  it('builds curved curtain walls, boolean-clipped gable/hip/shed roofs, and masterplan roads/plots into valid GLB', async () => {
+    const cfg = extractParametricConfigFromDrawing(null);
+    // Curve south wall into a curved glass curtain wall
+    cfg.walls[0].bulge = 0.28;
+    cfg.walls[0].isCurtain = true;
+    cfg.roofType = 'gable';
+    cfg.roofPitchDeg = 24;
+    cfg.siteEnabled = true;
+
+    const scene = buildParametricBuildingScene(cfg);
+    const names: string[] = [];
+    scene.traverse((o) => {
+      if (o.name) names.push(o.name);
+    });
+    expect(names.some((n) => n.includes('CurtainGlass'))).toBe(true);
+    expect(names.some((n) => n.includes('Mullion'))).toBe(true);
+    expect(names.some((n) => n.includes('GableWall_Clipped'))).toBe(true);
+    expect(names.some((n) => n.includes('Road_RD-01_Carriageway'))).toBe(true);
+    expect(names.some((n) => n.includes('Plot_PLT-01'))).toBe(true);
+
+    const quality = evaluateParametricModelQuality(cfg);
+    expect(quality.passed).toBe(true);
+    expect(quality.grade).toBe('A');
+    expect(quality.metrics.nanVertexCount).toBe(0);
+    expect(quality.metrics.curvedWallCount).toBe(1);
+    expect(quality.metrics.roadCount).toBeGreaterThanOrEqual(1);
+    expect(quality.metrics.plotCount).toBeGreaterThanOrEqual(2);
+
+    const glb = await exportParametricBuildingGlb(cfg);
+    expect(new DataView(glb).getUint32(0, true)).toBe(0x46546c67);
+
+    // Also verify hip and shed roof modes produce 0 NaN vertices
+    for (const rt of ['hip', 'shed'] as const) {
+      cfg.roofType = rt;
+      const q = evaluateParametricModelQuality(cfg);
+      expect(q.metrics.nanVertexCount).toBe(0);
+      expect(q.passed).toBe(true);
+    }
+
+    // Road ribbon edge cases (empty / 1 point / sharp turn miter clamp)
+    expect(buildPolylineRibbonPolygon2D([], 3)).toEqual([]);
+    expect(buildPolylineRibbonPolygon2D([{ x: 0, y: 0 }], 3)).toEqual([]);
+    const sharpRoad = buildPolylineRibbonPolygon2D(
+      [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 2, y: 1 }],
+      3
+    );
+    expect(sharpRoad).toHaveLength(6);
+    expect(polygonArea2D(sharpRoad)).toBeGreaterThan(10);
+  });
+
+  it('detects LLM/manual millimeter scale errors, open wall gaps, and out-of-bounds openings and auto-repairs them to Grade A', () => {
+    const broken = extractParametricConfigFromDrawing(null);
+    // Simulate typical LLM failures: 3600mm floor height, 0.45m open corner gap, window overflowing wall length
+    broken.floors[0].heightM = 3600;
+    broken.walls[0].x2 = 17.55; // Leaves 0.45m gap before W02 at (18, -7.2)
+    broken.openings.push({
+      id: 'BAD-WIN',
+      kind: 'window',
+      wallId: 'W02',
+      offsetM: 13.5,
+      widthM: 4.0, // Overflows 14.4m wall
+      heightM: 4.5, // Overflows 3.2m wallHeight
+      sillM: 0.9,
+    });
+
+    const beforeReport = evaluateParametricModelQuality(broken);
+    expect(beforeReport.passed).toBe(false);
+    expect(beforeReport.score).toBeLessThan(75);
+
+    const { config: fixed, fixesApplied } = autoRepairParametricConfig(broken);
+    expect(fixesApplied.length).toBeGreaterThanOrEqual(3);
+    const afterReport = evaluateParametricModelQuality(fixed);
+    expect(afterReport.passed).toBe(true);
+    expect(afterReport.grade).toBe('A');
+    expect(afterReport.metrics.danglingEndpointCount).toBe(0);
+    expect(afterReport.metrics.validOpeningRatio).toBe(1);
   });
 });

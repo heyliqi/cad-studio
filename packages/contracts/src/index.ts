@@ -91,6 +91,34 @@ export interface DwgHeaderInspection {
   complianceNote: string;
 }
 
+// PDF clean-room vector engineering drawing preprocessing inspection result
+export interface PdfPreprocessInspection {
+  isPdf: boolean;
+  pdfVersion: string;
+  pageCount: number;
+  isEncrypted: boolean;
+  isVectorReady: boolean;
+  vectorPathCount: number;
+  textCount: number;
+  imageCount: number;
+  detectedLayers: string[];
+  pageWidthMm: number;
+  pageHeightMm: number;
+  drawingScale: number; // e.g. 100 means 1:100 architectural scale
+  note: string;
+}
+
+// External process-isolated DWG converter profile catalog item
+export interface DwgConverterProfile {
+  id: string;
+  name: string;
+  repoUrl: string;
+  license: string;
+  isolationMode: string;
+  commandTemplate: string;
+  notes: string;
+}
+
 // 03. ResourceVersion: 不可变文件版本
 export interface ResourceVersion {
   id: string;
@@ -104,10 +132,11 @@ export interface ResourceVersion {
   sha256: string;
   storagePath?: string;
   downloadUrl?: string;
-  derivedRenderUrl?: string; // Populated when process-isolated converter produced a derived DXF
+  derivedRenderUrl?: string; // Populated when process-isolated DWG converter or vector PDF preprocessor produced a derived DXF
   coordinateSystem: CoordinateSystemSpec;
-  parseStatus: 'ready' | 'converted' | 'requires_converter' | 'failed';
+  parseStatus: 'ready' | 'converted' | 'requires_converter' | 'raster_pdf_unsupported' | 'failed';
   dwgHeader?: DwgHeaderInspection;
+  pdfInfo?: PdfPreprocessInspection;
   metadata?: Record<string, unknown>;
   createdAt: string;
 }
@@ -221,7 +250,7 @@ export interface Drawing {
   resourceId: string;
   resourceVersionId: string;
   fileName: string;
-  fileType: 'DXF' | 'DWG';
+  fileType: 'DXF' | 'DWG' | 'PDF';
   cadVersion: string;
   insUnits: number;
   coordinateSystem: CoordinateSystemSpec;
@@ -527,10 +556,117 @@ export interface SystemHealthStatus {
   sqliteReady: boolean;
   dataDir: string;
   dwgConverterConfigured: boolean;
+  dwgConverterBinaryFound?: boolean;
+  pdfVectorParserReady?: boolean;
+  aiRouterMode?: 'deterministic_only' | 'hybrid_auto' | 'llm_strict';
+  aiLlmConfigured?: boolean;
+  aiNetworkScope?: 'offline' | 'intranet' | 'external';
   projectCount: number;
   resourceCount: number;
   artifactCount: number;
   uptimeSeconds: number;
+}
+
+// Deterministic 3D Parametric Model Quality Gate Report
+export interface ModelQualityCheckItem {
+  code: string;
+  category: 'scale_unit' | 'wall_closure' | 'opening_bounds' | 'roof_curtain' | 'mesh_integrity' | 'site_road';
+  severity: 'pass' | 'warning' | 'error';
+  title: string;
+  detail: string;
+  autoFixable: boolean;
+}
+
+export interface ModelQualityReport {
+  score: number; // 0..100
+  grade: 'A' | 'B' | 'C' | 'BLOCKED';
+  passed: boolean;
+  metrics: {
+    footprintAreaSqm: number;
+    perimeterClosedRatio: number;
+    danglingEndpointCount: number;
+    validOpeningRatio: number;
+    curvedWallCount: number;
+    roadCount: number;
+    plotCount: number;
+    meshCount: number;
+    triangleCount: number;
+    degenerateTriangleCount: number;
+    nanVertexCount: number;
+    bboxMeters: [number, number, number];
+  };
+  checks: ModelQualityCheckItem[];
+}
+
+// Optional Intranet / External OpenAI-Compatible AI Router & 5-Gate Quality Contracts
+export type AiRoutingMode = 'deterministic_only' | 'hybrid_auto' | 'llm_strict';
+
+export interface AiRouterConfig {
+  mode: AiRoutingMode;
+  networkScope: 'intranet' | 'external';
+  providerPreset: 'ollama_local' | 'vllm_intranet' | 'deepseek' | 'qwen_dashscope' | 'openai' | 'custom_openai';
+  baseUrl: string;
+  model: string;
+  apiKey?: string;       // Only sent on PUT when updating
+  apiKeyMasked?: string; // Returned on GET (never exposes plaintext secret)
+  hasApiKey: boolean;
+  temperature: number;
+  timeoutSec: number;
+  minQualityScore: number;
+}
+
+export interface AiConnectionProbeResult {
+  reachable: boolean;
+  networkScope: 'offline' | 'intranet' | 'external';
+  latencyMs: number;
+  structuredJsonOk: boolean;
+  modelEcho: string;
+  message: string;
+}
+
+export interface AiDrawingContextDigest {
+  resourceVersionId: string;
+  fileName: string;
+  fileType: string;
+  unit: string;
+  calibrated: boolean;
+  spanMeters: [number, number];
+  entityCount: number;
+  layers: Array<{ name: string; entityCount: number; role: string }>;
+  blocks: Array<{ name: string; count: number; tags: string[] }>;
+  sampleTexts: string[];
+  hasMultiVersions: boolean;
+}
+
+export interface AiQualityGateItem {
+  gate: 'schema' | 'grounding' | 'unit_bounds' | 'geometry_closure' | 'dry_run';
+  label: string;
+  status: 'pass' | 'auto_fixed' | 'warn' | 'fail';
+  detail: string;
+}
+
+export type DeterministicAiToolName =
+  | 'inspect_drawing_statistics'
+  | 'run_deterministic_device_extraction'
+  | 'run_deterministic_space_extraction'
+  | 'compare_drawings_readonly'
+  | 'configure_and_export_parametric_glb';
+
+export interface AiPlanResponse {
+  source: 'llm_grounded' | 'deterministic_fallback' | 'deterministic_local';
+  networkScope: 'offline' | 'intranet' | 'external';
+  modelUsed: string;
+  latencyMs: number;
+  intentSummary: string;
+  reasoningNote: string;
+  toolName: DeterministicAiToolName;
+  effect: 'readonly' | 'write_derived' | 'export_file';
+  requiresConfirmation: boolean;
+  validatedParams: Record<string, unknown>;
+  qualityScore: number;
+  qualityPassed: boolean;
+  qualityGates: AiQualityGateItem[];
+  fallbackReason?: string;
 }
 
 /**

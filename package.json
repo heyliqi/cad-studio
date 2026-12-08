@@ -1,7 +1,7 @@
 {
   "name": "cad-studio",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "CAD Studio — 智能 CAD 图纸查看、解析、分析、数据提取及三维资产生产工作台",
   "scripts": {

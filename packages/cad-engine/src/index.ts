@@ -36,7 +36,7 @@ export interface DrawingParseMeta {
   resourceId: string;
   resourceVersionId: string;
   fileName: string;
-  fileType?: 'DXF' | 'DWG';
+  fileType?: 'DXF' | 'DWG' | 'PDF';
   parseDurationMs?: number;
 }
 
@@ -262,6 +262,7 @@ export function extractDrawingSnapshotFromDatabase(db: AcDbDatabase, meta: Drawi
     let text: string | undefined;
     let measurement: number | undefined;
     let attributes: Record<string, string> | undefined;
+    let rawProperties: Record<string, string | number | boolean> | undefined;
 
     if (type === 'LINE') {
       const sp = e.startPoint as { x?: number; y?: number } | undefined;
@@ -275,12 +276,26 @@ export function extractDrawingSnapshotFromDatabase(db: AcDbDatabase, meta: Drawi
       const count = Number(e.numberOfVertices ?? 0);
       const getPt2d = e.getPoint2dAt as ((idx: number) => { x: number; y: number }) | undefined;
       const getPt3d = e.getPoint3dAt as ((idx: number) => { x: number; y: number }) | undefined;
+      const getBulge = e.getBulgeAt as ((idx: number) => number) | undefined;
       const pts: CadPoint2D[] = [];
+      const bulges: Record<string, string | number | boolean> = {};
+      let hasBulge = false;
       for (let i = 0; i < count; i++) {
         const pt = typeof getPt2d === 'function' ? getPt2d.call(rawEnt, i) : typeof getPt3d === 'function' ? getPt3d.call(rawEnt, i) : null;
         if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
           pts.push({ x: Number(pt.x), y: Number(pt.y) });
+          if (typeof getBulge === 'function') {
+            const bVal = Number(getBulge.call(rawEnt, i) ?? 0);
+            if (Number.isFinite(bVal) && Math.abs(bVal) > 1e-4) {
+              bulges[`bulge_${pts.length - 1}`] = Number(bVal.toFixed(6));
+              hasBulge = true;
+            }
+          }
         }
+      }
+      if (hasBulge) {
+        bulges.hasCurvedSegments = true;
+        rawProperties = bulges;
       }
       vertices = pts;
       closed = Boolean(e.closed);
@@ -301,22 +316,38 @@ export function extractDrawingSnapshotFromDatabase(db: AcDbDatabase, meta: Drawi
         closed = true;
         lengthRaw = 2 * Math.PI * r;
         areaRaw = Math.PI * r * r;
-        vertices = [
-          { x: position.x + r, y: position.y },
-          { x: position.x, y: position.y + r },
-          { x: position.x - r, y: position.y },
-          { x: position.x, y: position.y - r },
-        ];
+        const circlePts: CadPoint2D[] = [];
+        for (let k = 0; k < 16; k++) {
+          const ang = (k / 16) * Math.PI * 2;
+          circlePts.push({ x: position.x + r * Math.cos(ang), y: position.y + r * Math.sin(ang) });
+        }
+        vertices = circlePts;
+        rawProperties = { radius: r };
       } else if (type === 'ARC' && r > 0) {
-        const sa = Number(e.startAngle ?? 0);
-        const ea = Number(e.endAngle ?? Math.PI * 2);
-        let sweep = ea - sa;
-        if (sweep < 0) sweep += Math.PI * 2;
+        const rawSa = Number(e.startAngle ?? 0);
+        const rawEa = Number(e.endAngle ?? Math.PI * 2);
+        const sa = Number.isFinite(rawSa) ? rawSa : 0;
+        const ea = Number.isFinite(rawEa) ? rawEa : Math.PI * 2;
+        const twoPi = Math.PI * 2;
+        let sweep = (((ea - sa) % twoPi) + twoPi) % twoPi;
+        if (sweep <= 1e-9) sweep = twoPi;
         lengthRaw = r * sweep;
-        vertices = [
-          { x: position.x + r * Math.cos(sa), y: position.y + r * Math.sin(sa) },
-          { x: position.x + r * Math.cos(ea), y: position.y + r * Math.sin(ea) },
-        ];
+        const steps = Math.max(8, Math.min(32, Math.ceil(sweep / (Math.PI / 16))));
+        const arcPts: CadPoint2D[] = [];
+        for (let k = 0; k <= steps; k++) {
+          const ang = sa + (sweep * k) / steps;
+          arcPts.push({
+            x: position.x + r * Math.cos(ang),
+            y: position.y + r * Math.sin(ang),
+          });
+        }
+        vertices = arcPts;
+        rawProperties = {
+          radius: Number(r.toFixed(3)),
+          startAngle: Number(sa.toFixed(6)),
+          endAngle: Number(ea.toFixed(6)),
+          bulge: Number(Math.tan(sweep / 4).toFixed(6)),
+        };
       }
     } else if (type === 'INSERT') {
       const pos = e.position as { x?: number; y?: number } | undefined;
@@ -400,6 +431,7 @@ export function extractDrawingSnapshotFromDatabase(db: AcDbDatabase, meta: Drawi
       text,
       measurement,
       attributes,
+      rawProperties,
     };
     entities.push(cadEnt);
 
@@ -515,7 +547,7 @@ export function extractDrawingSnapshotFromDatabase(db: AcDbDatabase, meta: Drawi
 export async function parseDxfBufferHeadless(
   fileName: string,
   buffer: ArrayBuffer,
-  meta: { resourceId: string; resourceVersionId: string }
+  meta: { resourceId: string; resourceVersionId: string; fileType?: 'DXF' | 'DWG' | 'PDF' }
 ): Promise<Drawing> {
   const started = performance.now();
   const dxfConverter = AcDbDatabaseConverterManager.instance.get(AcDbFileType.DXF);
@@ -526,11 +558,14 @@ export async function parseDxfBufferHeadless(
   const db = new AcDbDatabase();
   await db.read(buffer, { readOnly: true, minimumChunkSize: 2000 }, AcDbFileType.DXF);
   const parseDurationMs = Math.round(performance.now() - started);
+  const inferredType =
+    meta.fileType ??
+    (/\.pdf$/i.test(fileName) ? 'PDF' : /\.dwg$/i.test(fileName) ? 'DWG' : 'DXF');
   return extractDrawingSnapshotFromDatabase(db, {
     resourceId: meta.resourceId,
     resourceVersionId: meta.resourceVersionId,
     fileName,
-    fileType: 'DXF',
+    fileType: inferredType,
     parseDurationMs,
   });
 }
@@ -631,7 +666,7 @@ export class CadViewportController {
   async loadDxfBuffer(
     fileName: string,
     buffer: ArrayBuffer,
-    meta: { resourceId: string; resourceVersionId: string; fileType?: 'DXF' | 'DWG' },
+    meta: { resourceId: string; resourceVersionId: string; fileType?: 'DXF' | 'DWG' | 'PDF' },
     theme: 'dark' | 'light' = 'dark'
   ): Promise<Drawing> {
     if (!this.docManager) {
@@ -645,7 +680,9 @@ export class CadViewportController {
       dxfConverter.config.useWorker = false;
     }
 
-    const ok = await mgr.openDocument(fileName, buffer, {
+    // Derived DXF buffers from converted DWG or vector-preprocessed PDF must carry .dxf extension for AcApDocManager routing
+    const renderDocName = /\.dxf$/i.test(fileName) ? fileName : `${fileName}.derived.dxf`;
+    const ok = await mgr.openDocument(renderDocName, buffer, {
       mode: AcEdOpenMode.Read,
       minimumChunkSize: 1500,
     });
@@ -661,11 +698,14 @@ export class CadViewportController {
     }
 
     const parseDurationMs = Math.round(performance.now() - started);
+    const inferredType =
+      meta.fileType ??
+      (/\.pdf$/i.test(fileName) ? 'PDF' : /\.dwg$/i.test(fileName) ? 'DWG' : 'DXF');
     const snapshot = extractDrawingSnapshotFromDatabase(mgr.curDocument.database, {
       resourceId: meta.resourceId,
       resourceVersionId: meta.resourceVersionId,
       fileName,
-      fileType: meta.fileType ?? 'DXF',
+      fileType: inferredType,
       parseDurationMs,
     });
     this.callbacks.onViewChanged?.();
